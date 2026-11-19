@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 )
@@ -136,6 +137,43 @@ func parseSnapshotIDs(out []byte) []string {
 	return ids
 }
 
+// taggedSnapshot restic snapshots --json 里的一项：快照 ID 与它所属的运行（标签 run:<id>，没有时为 0）
+type taggedSnapshot struct {
+	id    string
+	runID int64
+}
+
+// parseTaggedSnapshots 解析 restic snapshots --json，带出每个快照的运行标签
+func parseTaggedSnapshots(out []byte) ([]taggedSnapshot, error) {
+	var list []struct {
+		ID   string   `json:"id"`
+		Tags []string `json:"tags"`
+	}
+	out = bytes.TrimSpace(out)
+	if len(out) == 0 {
+		return nil, nil
+	}
+	if err := json.Unmarshal(out, &list); err != nil {
+		return nil, fmt.Errorf("无法解析快照列表：%w", err)
+	}
+	ret := make([]taggedSnapshot, 0, len(list))
+	for _, s := range list {
+		if s.ID == "" {
+			continue
+		}
+		snap := taggedSnapshot{id: s.ID}
+		for _, t := range s.Tags {
+			if v, ok := strings.CutPrefix(t, "run:"); ok {
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+					snap.runID = n
+				}
+			}
+		}
+		ret = append(ret, snap)
+	}
+	return ret, nil
+}
+
 // countRemoved 解析 restic forget --json 的输出，返回删除的快照数
 func countRemoved(out []byte) int {
 	var groups []struct {
@@ -155,7 +193,8 @@ var snapshotIDPattern = regexp.MustCompile(`^[0-9a-f]{8,64}$`)
 
 // forgetIDs 生成 `restic forget -- <快照 ID>…`，删除指定的快照（失败运行的回滚）。
 // cmdbuild 只提供按保留规则的 forget，这里沿用它为同一仓库生成的地址、环境变量与全局参数，只换子命令和操作数。
-func forgetIDs(r cmdbuild.Repo, ids []string) (cmdbuild.Cmd, error) {
+// retryLock 大于零时带上 --retry-lock：拿不到独占锁先等这么久再放弃。
+func forgetIDs(r cmdbuild.Repo, ids []string, retryLock time.Duration) (cmdbuild.Cmd, error) {
 	if len(ids) == 0 {
 		return cmdbuild.Cmd{}, errors.New("没有要删除的快照")
 	}
@@ -172,6 +211,9 @@ func forgetIDs(r cmdbuild.Repo, ids []string) (cmdbuild.Cmd, error) {
 		return cmdbuild.Cmd{}, errors.New("restic 命令格式不符合预期")
 	}
 	c.Args[0] = "forget"
+	if retryLock > 0 {
+		c.Args = append(c.Args, "--retry-lock", retryLock.String())
+	}
 	c.Args = append(append(c.Args, "--"), ids...)
 	return c, nil
 }

@@ -1,10 +1,12 @@
 package run_svc
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cago-frame/cago/pkg/logger"
 	"github.com/stretchr/testify/assert"
@@ -14,11 +16,13 @@ import (
 
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 	"github.com/opskat/opsnap/internal/model/entity/repo_entity"
+	"github.com/opskat/opsnap/internal/model/entity/run_entity"
 	"github.com/opskat/opsnap/internal/pkg/executor"
 	"github.com/opskat/opsnap/internal/pkg/repolock"
 	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 	"github.com/opskat/opsnap/internal/repository/repo_repo"
+	"github.com/opskat/opsnap/internal/repository/run_repo"
 )
 
 // logRecorder 收集日志文本，用来断言「同一个失败原因只记一次」
@@ -220,6 +224,102 @@ func TestCleanupForgetPending(t *testing.T) {
 		got, err := job_repo.Job().Find(f.ctx, gone.ID)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1000), got.ForgetPendingAt, "位置没了不算这个任务的错，标记留着")
+	})
+}
+
+// TestCleanupForgetPendingDiscardsFailedRuns 补做同时删除失败运行留下的快照：
+// 回滚撞锁时没删掉的快照仍带着 run:<id> 标签，按运行记录的状态找出来删掉
+func TestCleanupForgetPendingDiscardsFailedRuns(t *testing.T) {
+	addRun := func(f *fixture, j *job_entity.Job, status string) int64 {
+		r := run_entity.New(j.ID, j.Name, run_entity.TriggerSchedule, time.Now())
+		r.Status = status
+		require.NoError(t, run_repo.Run().Create(f.ctx, r))
+		return r.ID
+	}
+	snap := func(id string, tags ...string) string {
+		return fmt.Sprintf(`{"id":%q,"short_id":%q,"tags":["%s"]}`, id, id[:8], strings.Join(tags, `","`))
+	}
+
+	t.Run("只删失败运行的快照，然后照常按保留规则清理并清标记", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pendingJob(t, f.repoID, "待清理", 1000)
+		failed := addRun(f, j, run_entity.StatusFailed)
+		ok := addRun(f, j, run_entity.StatusSuccess)
+		warn := addRun(f, j, run_entity.StatusWarning)
+		jt := "job:" + strconv.FormatInt(j.ID, 10)
+		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{Output: "[" + strings.Join([]string{
+			snap("aaaaaaaa1111", jt, fmt.Sprintf("run:%d", failed)),
+			snap("bbbbbbbb2222", jt, fmt.Sprintf("run:%d", ok)),
+			snap("cccccccc3333", jt, fmt.Sprintf("run:%d", warn)),
+			snap("dddddddd4444", jt, "run:99999"), // 运行记录已过期：不知道结果，不动
+			snap("eeeeeeee5555", jt),              // 没有运行标签：不动
+		}, ",") + "]"})
+
+		rec := captureLog(t)
+		require.NoError(t, f.svc.CleanupForgetPending(f.ctx))
+
+		snaps := calls(f.exec, "restic", "snapshots")
+		require.Len(t, snaps, 1)
+		assert.Contains(t, strings.Join(snaps[0].Args, " "), "--tag "+jt, "只查这个任务的快照")
+		forgets := calls(f.exec, "restic", "forget")
+		require.Len(t, forgets, 2)
+		assert.Equal(t, []string{"--", "aaaaaaaa1111"}, forgets[0].Args[len(forgets[0].Args)-2:])
+		assert.NotContains(t, forgets[0].Args, "--retry-lock", "补做持有独占锁，不再等")
+		assert.Contains(t, strings.Join(forgets[1].Args, " "), "--tag "+jt, "随后按保留规则清理")
+
+		got, err := job_repo.Job().Find(f.ctx, j.ID)
+		require.NoError(t, err)
+		assert.Zero(t, got.ForgetPendingAt)
+		assert.True(t, rec.contains("1 个失败运行留下的快照"), strings.Join(rec.lines, ""))
+	})
+
+	t.Run("快照所属的运行还没记完结果：先不删，标记留着等下一轮", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pendingJob(t, f.repoID, "待清理", 1000)
+		running := addRun(f, j, run_entity.StatusRunning)
+		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{Output: "[" +
+			snap("aaaaaaaa1111", "job:"+strconv.FormatInt(j.ID, 10), fmt.Sprintf("run:%d", running)) + "]"})
+
+		require.NoError(t, f.svc.CleanupForgetPending(f.ctx))
+
+		forgets := calls(f.exec, "restic", "forget")
+		require.Len(t, forgets, 1, "只做按保留规则的清理")
+		assert.NotContains(t, forgets[0].Args, "aaaaaaaa1111")
+		got, err := job_repo.Job().Find(f.ctx, j.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1000), got.ForgetPendingAt, "还欠着这个快照的去留")
+	})
+
+	t.Run("删除时撞锁：标记留着，不算失败，也不做按保留规则的清理", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pendingJob(t, f.repoID, "待清理", 1000)
+		failed := addRun(f, j, run_entity.StatusFailed)
+		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{Output: "[" +
+			snap("aaaaaaaa1111", "job:"+strconv.FormatInt(j.ID, 10), fmt.Sprintf("run:%d", failed)) + "]"})
+		f.exec.On(executor.Match("restic", "forget"), executor.Step{ExitCode: 11, Output: lockedOutput})
+
+		require.NoError(t, f.svc.CleanupForgetPending(f.ctx))
+
+		assert.Len(t, calls(f.exec, "restic", "forget"), 1)
+		got, err := job_repo.Job().Find(f.ctx, j.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1000), got.ForgetPendingAt)
+		assert.Empty(t, got.ForgetPendingError)
+	})
+
+	t.Run("查询快照失败：保留标记并记下原因", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pendingJob(t, f.repoID, "待清理", 1000)
+		f.exec.On(executor.Match("restic", "snapshots"),
+			executor.Step{ExitCode: 1, Output: `{"message_type":"exit_error","code":1,"message":"wrong password"}`})
+
+		require.NoError(t, f.svc.CleanupForgetPending(f.ctx))
+
+		assert.Empty(t, calls(f.exec, "restic", "forget"))
+		got, err := job_repo.Job().Find(f.ctx, j.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1000), got.ForgetPendingAt)
+		assert.Contains(t, got.ForgetPendingError, "wrong password")
 	})
 }
 

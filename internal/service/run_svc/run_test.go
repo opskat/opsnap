@@ -506,6 +506,59 @@ func TestDumpNonZeroLeavesNoSnapshot(t *testing.T) {
 	assert.Equal(t, []notify_entity.EventType{notify_entity.EventFailed}, f.notify.types())
 }
 
+// TestRollbackRepoLocked 删除失败运行的快照时撞上同一存储位置上的并发备份：
+// 先带 --retry-lock 等一会儿，仍然撞锁就把任务记为待清理，由空闲时的补做删除，而不是丢给管理员手动处理
+func TestRollbackRepoLocked(t *testing.T) {
+	dumpFails := func(f *fixture) {
+		f.exec.On(executor.Match("restic", "backup"),
+			executor.Step{ExitCode: 1, Output: "mysqldump: error\n" + summary("deadbeef", 10, 10)})
+	}
+
+	t.Run("回滚的 forget 带上重试", func(t *testing.T) {
+		f := setupRunTest(t)
+		dumpFails(f)
+		j := f.mysqlJob(t)
+
+		f.run(t, j.ID, run_entity.TriggerManual)
+
+		forgets := calls(f.exec, "restic", "forget")
+		require.Len(t, forgets, 1)
+		assert.Contains(t, strings.Join(forgets[0].Args, " "), "--retry-lock 5m0s")
+		assert.Equal(t, "deadbeef", forgets[0].Args[len(forgets[0].Args)-1], "快照 ID 仍是最后的操作数")
+	})
+
+	t.Run("仍然撞锁：任务记为待清理，日志说明稍后自动删除", func(t *testing.T) {
+		f := setupRunTest(t)
+		dumpFails(f)
+		j := f.mysqlJob(t)
+		f.exec.On(executor.Match("restic", "forget"), executor.Step{ExitCode: 11, Output: lockedOutput})
+
+		r := f.run(t, j.ID, run_entity.TriggerManual)
+
+		assert.Equal(t, run_entity.StatusFailed, r.Status)
+		assert.Contains(t, logText(r), "稍后自动删除")
+		assert.NotContains(t, logText(r), "请在存储位置手动删除")
+		got, err := job_repo.Job().Find(f.ctx, j.ID)
+		require.NoError(t, err)
+		assert.NotZero(t, got.ForgetPendingAt, "交给空闲时的补做")
+	})
+
+	t.Run("被锁以外的失败：仍提示手动删除，不打待清理", func(t *testing.T) {
+		f := setupRunTest(t)
+		dumpFails(f)
+		j := f.mysqlJob(t)
+		f.exec.On(executor.Match("restic", "forget"),
+			executor.Step{ExitCode: 1, Output: `{"message_type":"exit_error","code":1,"message":"wrong password"}`})
+
+		r := f.run(t, j.ID, run_entity.TriggerManual)
+
+		assert.Contains(t, logText(r), "请在存储位置手动删除")
+		got, err := job_repo.Job().Find(f.ctx, j.ID)
+		require.NoError(t, err)
+		assert.Zero(t, got.ForgetPendingAt)
+	})
+}
+
 func TestLaterFailureRollsBackEarlierSnapshots(t *testing.T) {
 	f := setupRunTest(t)
 	j := f.mysqlJob(t)

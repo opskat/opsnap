@@ -21,6 +21,7 @@ import (
 	"github.com/opskat/opsnap/internal/model/entity/setting_entity"
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/repolock"
+	"github.com/opskat/opsnap/internal/pkg/resticrepo"
 	"github.com/opskat/opsnap/internal/pkg/rsh"
 	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/pkg/sshconn"
@@ -586,13 +587,22 @@ func (e *execution) rollback() {
 	if len(ids) == 0 {
 		return
 	}
-	cmd, err := forgetIDs(e.repo, ids)
+	// 与按保留规则的 forget 一样先等一会儿锁：同一存储位置上的并发备份持有非独占锁
+	cmd, err := forgetIDs(e.repo, ids, forgetRetryLock)
 	if err != nil {
 		e.log.errorf("无法删除本次运行留下的快照 %s：%v", strings.Join(ids, " "), err)
 		return
 	}
 	out := newCapBuffer()
 	code, err := e.exec(ctx, cmd, out)
+	if err == nil && code != 0 && resticrepo.Locked(code, out.tail()) {
+		// 仍被别的备份占着：快照带着本次运行的标签，运行记为失败后由空闲时的补做删除
+		e.log.warnf("存储位置正被其他备份占用，本次运行留下的快照 %s 稍后自动删除", strings.Join(ids, " "))
+		if err := job_repo.Job().MarkForgetPending(ctx, e.job.ID, e.now().Unix()); err != nil {
+			e.log.errorf("标记待清理失败，请在存储位置手动删除快照 %s：%v", strings.Join(ids, " "), err)
+		}
+		return
+	}
 	if err != nil || code != 0 {
 		e.log.errorf("删除本次运行留下的快照 %s 失败，请在存储位置手动删除：%s", strings.Join(ids, " "), out.tail())
 		return
