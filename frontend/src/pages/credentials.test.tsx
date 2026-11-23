@@ -222,6 +222,35 @@ describe("密钥列表", () => {
     }
   });
 
+  it("http 访问时在抽屉里复制公钥，真的复制到剪贴板", async () => {
+    setup();
+    const user = userEvent.setup();
+    const own = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    // 按浏览器的行为模拟：execCommand("copy") 只复制拿着焦点的输入框里选中的文字；
+    // 抽屉是模态的，焦点被拉回抽屉时什么都复制不到，但 execCommand 照样返回 true
+    let copied = "";
+    Object.defineProperty(document, "execCommand", {
+      value: (cmd: string) => {
+        const el = document.activeElement;
+        copied = el instanceof HTMLTextAreaElement ? el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0) : "";
+        return cmd === "copy";
+      },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const dialog = await openEdit(user, "ops 私钥");
+      await user.click(within(dialog).getByRole("button", { name: "复制公钥" }));
+      expect(copied).toBe(OPS_PUB);
+      expect(within(dialog).getByRole("button", { name: "已复制" })).toBeInTheDocument();
+    } finally {
+      if (own) Object.defineProperty(navigator, "clipboard", own);
+      else delete (navigator as unknown as Record<string, unknown>).clipboard;
+      delete (document as unknown as Record<string, unknown>).execCommand;
+    }
+  });
+
   it("没有内容的条目显示「—」并禁用复制", async () => {
     setup({ "GET /credentials": ok({ list: [EMPTY_ONE] }) });
     const copy = await screen.findByRole("button", { name: "复制 空的密码 的密码" });

@@ -22,10 +22,16 @@ function legacyCopy(text: string): boolean {
   });
 
   const previous = document.activeElement as HTMLElement | null;
-  document.body.appendChild(area);
+  // 模态对话框 / 抽屉会把移出去的焦点立刻拉回来，文本框挂在 body 上就选不中，
+  // execCommand 却照样返回 true。所以挂进当前焦点所在的对话框里。
+  const host = previous?.closest<HTMLElement>("[role=dialog], [role=alertdialog]") ?? document.body;
+  host.appendChild(area);
   try {
+    area.focus();
     area.select();
     area.setSelectionRange(0, text.length);
+    // 焦点没落到文本框上，复制出来的不会是这段文字，不能报成功
+    if (document.activeElement !== area) return false;
     return document.execCommand("copy");
   } catch {
     return false;
