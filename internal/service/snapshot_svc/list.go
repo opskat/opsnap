@@ -183,16 +183,52 @@ func (s *snapshotSvc) list(ctx context.Context, jobID int64) (*snapshot.ListResp
 	for _, r := range runs {
 		runByID[r.ID] = r
 	}
-	reasons := s.reasons(ctx, a, list)
+	// 对超出最近 500 条运行记录的快照按需补查运行状态，确保与清理路径 partitionJobSnapshots 一致
+	for _, sn := range list {
+		rid := sn.runID()
+		if rid <= 0 {
+			continue
+		}
+		if _, seen := runByID[rid]; seen {
+			continue
+		}
+		r, ferr := run_repo.Run().Find(ctx, rid)
+		if ferr != nil {
+			return nil, ferr
+		}
+		runByID[rid] = r
+	}
 
+	validList := make([]*resticSnapshot, 0, len(list))
 	snapByID := make(map[string]*resticSnapshot, len(list))
-	physNodes := make(map[string]pgphysical.Meta)
+	allPhysMeta := make(map[string]pgphysical.Meta)
+	validPhysNodes := make(map[string]pgphysical.Meta)
+	invalidRunReason := make(map[string]string)
 	for _, sn := range list {
 		snapByID[sn.ID] = sn
+		st := ""
+		if r := runByID[sn.runID()]; r != nil {
+			st = r.Status
+		}
+		invalid := false
+		switch st {
+		case run_entity.StatusFailed:
+			invalid = true
+			invalidRunReason[sn.ID] = "该快照所属运行失败，属于待清理的残余快照，不可作为恢复时间点"
+		case run_entity.StatusRunning:
+			invalid = true
+			invalidRunReason[sn.ID] = "该快照所属运行尚未完成，暂不可作为恢复时间点"
+		default:
+			validList = append(validList, sn)
+		}
 		if meta, isPhys, _ := pgphysical.ParseTags(sn.Tags); isPhys {
-			physNodes[sn.ID] = meta
+			allPhysMeta[sn.ID] = meta
+			if !invalid {
+				validPhysNodes[sn.ID] = meta
+			}
 		}
 	}
+	reasons := s.reasons(ctx, a, validList)
 
 	backupMode := a.job.BackupMode
 	if backupMode == "" {
@@ -223,21 +259,65 @@ func (s *snapshotSvc) list(ctx context.Context, jobID int64) (*snapshot.ListResp
 		} else if run != nil && len(run.SnapshotIDs) == 1 {
 			it.BytesAdded = run.BytesAdded
 		}
-		if meta, isPhys := physNodes[sn.ID]; isPhys {
-			it.Physical = buildPhysicalInfo(a.job.Name, sn, meta, snapByID, physNodes, runByID)
+		if meta, isPhys := allPhysMeta[sn.ID]; isPhys {
+			if reason := invalidRunReason[sn.ID]; reason != "" {
+				it.Physical = buildInvalidRunPhysicalInfo(a.job.Name, sn, meta, run, reason)
+			} else {
+				it.Physical = buildPhysicalInfo(a.job.Name, sn, meta, snapByID, validPhysNodes, invalidRunReason, runByID)
+			}
 		}
 		resp.Snapshots = append(resp.Snapshots, it)
 	}
 	return resp, nil
 }
 
-// buildPhysicalInfo 为单个物理快照构建链元数据、可恢复状态、有序祖先链与恢复命令。
+// buildInvalidRunPhysicalInfo 为失败或运行中的物理残余快照构建不可恢复信息（不生成恢复步骤）。
+func buildInvalidRunPhysicalInfo(
+	jobName string,
+	sn *resticSnapshot,
+	meta pgphysical.Meta,
+	run *run_entity.Run,
+	reason string,
+) *snapshot.PhysicalInfo {
+	restoreTime := sn.restoreUnix(run)
+	archiveSize := sn.archiveSize(run)
+	archivePath := physicalArchivePath(sn)
+	filename := physicalFilename(jobName, sn, meta)
+	return &snapshot.PhysicalInfo{
+		Kind:         meta.Kind,
+		ChainID:      meta.ChainID,
+		Seq:          meta.Seq,
+		ParentID:     meta.ParentID,
+		SystemID:     meta.SystemID,
+		PGMajor:      meta.PGMajor,
+		RestoreTime:  restoreTime,
+		ArchiveSize:  archiveSize,
+		Path:         archivePath,
+		Filename:     filename,
+		Recoverable:  false,
+		BrokenReason: reason,
+		Chain: []*snapshot.PhysicalChainNode{{
+			ID:          sn.ID,
+			ShortID:     sn.short(),
+			Kind:        meta.Kind,
+			Seq:         meta.Seq,
+			Time:        sn.unix(),
+			RestoreTime: restoreTime,
+			ArchiveSize: archiveSize,
+			Path:        archivePath,
+			Filename:    filename,
+		}},
+	}
+}
+
+// buildPhysicalInfo 为单个有效物理快照构建链元数据、可恢复状态、有序祖先链与恢复命令。
 func buildPhysicalInfo(
 	jobName string,
 	sn *resticSnapshot,
 	meta pgphysical.Meta,
 	snapByID map[string]*resticSnapshot,
 	physNodes map[string]pgphysical.Meta,
+	invalidRunReason map[string]string,
 	runByID map[int64]*run_entity.Run,
 ) *snapshot.PhysicalInfo {
 	res := pgphysical.ResolveChain(sn.ID, physNodes)
@@ -279,6 +359,10 @@ func buildPhysicalInfo(
 		return info
 	}
 	if res.MissingID != "" {
+		if invalidRunReason[res.MissingID] != "" {
+			info.BrokenReason = fmt.Sprintf("父快照 %s 所属运行未成功，不可用于恢复", res.MissingID)
+			return info
+		}
 		if _, exists := snapByID[res.MissingID]; exists {
 			info.BrokenReason = fmt.Sprintf("父快照 %s 不是物理备份快照", res.MissingID)
 			return info

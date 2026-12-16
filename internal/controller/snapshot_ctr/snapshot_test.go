@@ -964,3 +964,85 @@ func TestPhysicalDownloadAndCheckDownload(t *testing.T) {
 		assert.Equal(t, code.SnapshotPathNotFound, jsonCode(t, r))
 	})
 }
+
+func TestPhysicalFailedAndRunningSnapshotsExcludedFromRecoverableAndRetention(t *testing.T) {
+	e := setup(t)
+	jobID := e.createPhysicalPGJob(t, "pg-failed-residual", job_entity.BackupModePhysical, "7d", 7)
+
+	tFull := time.Date(2026, 10, 1, 3, 0, 0, 0, time.UTC)
+	tInc2 := time.Date(2026, 10, 3, 3, 0, 0, 0, time.UTC)
+	// 失败运行残余快照时间远晚于有效快照（17 天后），若误入保留锚点会把有效快照挤出 7d 窗口
+	tFailed := time.Date(2026, 10, 20, 3, 0, 0, 0, time.UTC)
+	tRunning := time.Date(2026, 10, 21, 3, 0, 0, 0, time.UTC)
+
+	require.NoError(t, run_repo.Run().Create(e.ctx, &run_entity.Run{
+		ID: 100, JobID: jobID, JobName: "pg-failed-residual", Trigger: "schedule", Status: run_entity.StatusSuccess,
+		StartedAt: tFull.Unix(), FinishedAt: tFull.Add(time.Minute).Unix(),
+		SnapshotIDs: []string{physFullID[:8]}, Steps: []run_entity.Step{}, Log: []run_entity.LogLine{},
+	}))
+	require.NoError(t, run_repo.Run().Create(e.ctx, &run_entity.Run{
+		ID: 101, JobID: jobID, JobName: "pg-failed-residual", Trigger: "schedule", Status: run_entity.StatusSuccess,
+		StartedAt: tInc2.Unix(), FinishedAt: tInc2.Add(time.Minute).Unix(),
+		SnapshotIDs: []string{physInc2ID[:8]}, Steps: []run_entity.Step{}, Log: []run_entity.LogLine{},
+	}))
+	require.NoError(t, run_repo.Run().Create(e.ctx, &run_entity.Run{
+		ID: 102, JobID: jobID, JobName: "pg-failed-residual", Trigger: "schedule", Status: run_entity.StatusFailed,
+		StartedAt: tFailed.Unix(), FinishedAt: tFailed.Add(time.Minute).Unix(),
+		SnapshotIDs: []string{}, Steps: []run_entity.Step{}, Log: []run_entity.LogLine{},
+	}))
+	require.NoError(t, run_repo.Run().Create(e.ctx, &run_entity.Run{
+		ID: 103, JobID: jobID, JobName: "pg-failed-residual", Trigger: "manual", Status: run_entity.StatusRunning,
+		StartedAt:   tRunning.Unix(),
+		SnapshotIDs: []string{}, Steps: []run_entity.Step{}, Log: []run_entity.LogLine{},
+	}))
+
+	fullTags := append([]string{fmt.Sprintf("job:%d", jobID), "run:100"}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindFull, ChainID: "chain-ok", Seq: 1, SystemID: "73999111222333", PGMajor: 18,
+	})...)
+	inc2Tags := append([]string{fmt.Sprintf("job:%d", jobID), "run:101"}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindInc, ChainID: "chain-ok", Seq: 2, ParentID: physFullID, SystemID: "73999111222333", PGMajor: 18,
+	})...)
+	failedTags := append([]string{fmt.Sprintf("job:%d", jobID), "run:102"}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindInc, ChainID: "chain-ok", Seq: 3, ParentID: physInc2ID, SystemID: "73999111222333", PGMajor: 18,
+	})...)
+	runningTags := append([]string{fmt.Sprintf("job:%d", jobID), "run:103"}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindInc, ChainID: "chain-ok", Seq: 3, ParentID: physInc2ID, SystemID: "73999111222333", PGMajor: 18,
+	})...)
+
+	snapsJSON := mustMarshalSnaps(t,
+		makeSnapObj(physFullID, tFull, []string{"/" + pgphysical.SnapshotPath}, fullTags, map[string]any{"data_added": 100, "total_bytes_processed": 1000}),
+		makeSnapObj(physInc2ID, tInc2, []string{"/" + pgphysical.SnapshotPath}, inc2Tags, map[string]any{"data_added": 50, "total_bytes_processed": 500}),
+		makeSnapObj(physInc3ID, tFailed, []string{"/" + pgphysical.SnapshotPath}, failedTags, map[string]any{"data_added": 20, "total_bytes_processed": 200}),
+		makeSnapObj(physBrokenID, tRunning, []string{"/" + pgphysical.SnapshotPath}, runningTags, map[string]any{"data_added": 10, "total_bytes_processed": 100}),
+	)
+	e.fake.On(resticSub("snapshots"), executor.Step{Output: snapsJSON})
+
+	resp := &snapapi.ListResponse{}
+	require.NoError(t, e.mux.Do(e.ctx, &snapapi.ListRequest{ID: jobID}, resp))
+	require.Len(t, resp.Snapshots, 4)
+
+	byID := map[string]*snapapi.Item{}
+	for _, it := range resp.Snapshots {
+		byID[it.ID] = it
+	}
+
+	// 失败运行的残余快照与运行中快照不能被展示为可恢复时间点，也不能参与保留规则锚点演算
+	failedSnap := byID[physInc3ID]
+	require.NotNil(t, failedSnap.Physical)
+	assert.False(t, failedSnap.Physical.Recoverable, "失败运行的残余快照不能展示为可恢复")
+	assert.Empty(t, failedSnap.Physical.RestoreCommand, "失败运行的残余快照不能生成恢复步骤")
+	assert.NotEmpty(t, failedSnap.Physical.BrokenReason)
+	assert.Empty(t, failedSnap.Reasons, "失败运行的残余快照不应进入保留集合")
+
+	runningSnap := byID[physBrokenID]
+	require.NotNil(t, runningSnap.Physical)
+	assert.False(t, runningSnap.Physical.Recoverable, "运行中快照不能展示为可恢复")
+	assert.Empty(t, runningSnap.Physical.RestoreCommand)
+	assert.NotEmpty(t, runningSnap.Physical.BrokenReason)
+	assert.Empty(t, runningSnap.Reasons)
+
+	// 保留锚点应以最新有效快照（tInc2）为准，因此 physFullID 与 physInc2ID 都在 7d 窗口内（last）
+	assert.Equal(t, []string{snapapi.ReasonLast}, byID[physFullID].Reasons)
+	assert.Equal(t, []string{snapapi.ReasonLast}, byID[physInc2ID].Reasons)
+	assert.True(t, byID[physInc2ID].Physical.Recoverable)
+}

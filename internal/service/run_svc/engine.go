@@ -536,7 +536,8 @@ func (e *execution) backup(ctx context.Context, cmd cmdbuild.Cmd, label string) 
 	return err
 }
 
-// backupWithOutput 执行一次 restic backup 并返回快照 ID 与截断后的原始输出，供物理增量失败分类使用。
+// backupWithOutput 执行一次 restic backup 并返回快照 ID 与截断至 capBuffer 上限的完整原始输出，
+// 供物理增量失败分类使用（避免 restic --json 末尾多行输出将 pg_basebackup 的报错信息截断）。
 func (e *execution) backupWithOutput(ctx context.Context, cmd cmdbuild.Cmd, label string) (string, string, error) {
 	res := &resticResult{}
 	// 生成快照阶段从已完成的总量重新算起：文件任务的 restic 要读一遍整个镜像，不能停在 rsync 的传输量上
@@ -550,23 +551,24 @@ func (e *execution) backupWithOutput(ctx context.Context, cmd cmdbuild.Cmd, labe
 	if res.snapshotID != "" && (err != nil || code != 0) {
 		e.orphans = append(e.orphans, res.snapshotID)
 	}
+	rawOut := raw.buf.String()
 	if err != nil {
-		return "", raw.tail(), err
+		return "", rawOut, err
 	}
 	switch {
 	case code == resticIncomplete:
-		return "", raw.tail(), fmt.Errorf("%s失败：快照不完整，部分文件无法读取（restic 退出码 3）", label)
+		return "", rawOut, fmt.Errorf("%s失败：快照不完整，部分文件无法读取（restic 退出码 3）", label)
 	case code != 0:
-		return "", raw.tail(), fmt.Errorf("%s失败：导出命令或 restic 以退出码 %d 结束", label, code)
+		return "", rawOut, fmt.Errorf("%s失败：导出命令或 restic 以退出码 %d 结束", label, code)
 	case res.snapshotID == "":
-		return "", raw.tail(), fmt.Errorf("%s失败：restic 没有报告快照 ID", label)
+		return "", rawOut, fmt.Errorf("%s失败：restic 没有报告快照 ID", label)
 	}
 	e.run.SnapshotIDs = append(e.run.SnapshotIDs, res.snapshotID)
 	e.committed += res.processed
 	e.run.BytesProcessed = e.committed // 精确值取代实时进度
 	e.run.BytesAdded += res.added
 	e.save()
-	return res.snapshotID, raw.tail(), nil
+	return res.snapshotID, rawOut, nil
 }
 
 // forget 按任务的保留规则与物理链祖先保护删除过期快照（只限本任务的标签；空间回收交给每周维护）。

@@ -862,6 +862,41 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 		}
 	})
 
+	t.Run("多行 restic JSON 尾输出不截断 pg_basebackup 的运行期错误特征（WAL 回收不误降级）", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pgPhysicalJob(t, 7)
+		seedExistingFull(t, f, j)
+		probeCount := 0
+		f.withPGPhysical(func() time.Time { return baseTime.Add(time.Hour) }, f.exec, func(context.Context, cmdbuild.DBConn) (PGPhysicalInfo, error) {
+			probeCount++
+			if probeCount == 1 {
+				return PGPhysicalInfo{
+					SystemID: testPGSysID, PGMajor: 18, SummarizeWAL: "on",
+					WALSummaries:  []PGWALSummary{{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/3000000"}},
+					SummarizedTLI: 1, SummarizedLSN: "0/3000000",
+				}, nil
+			}
+			// 即使复检时 WAL Summary 也出现变化，前面 pg_basebackup 的 WAL 被回收错误仍须被识别为运行期错误而非降级
+			return PGPhysicalInfo{
+				SystemID: testPGSysID, PGMajor: 18, SummarizeWAL: "on",
+				WALSummaries:  nil,
+				SummarizedTLI: 1, SummarizedLSN: "0/3000000",
+			}, nil
+		})
+		multiLineOut := strings.Join([]string{
+			"pg_basebackup: error: could not read from server: ERROR: requested WAL segment 000000010000000000000003 has already been removed",
+			`{"message_type":"status","bytes_done":1024}`,
+			`{"message_type":"error","during":"archival","message":"stdin command exited with status 1"}`,
+			`{"message_type":"exit_error","code":1,"message":"Fatal: unable to save snapshot"}`,
+			`{"message_type":"exit_error","code":1,"message":"command exited with non-zero status"}`,
+		}, "\n")
+		f.exec.On(executor.Match("restic", "backup"), executor.Step{ExitCode: 1, Output: multiLineOut})
+
+		r := f.run(t, j.ID, run_entity.TriggerManual)
+		assert.Equal(t, run_entity.StatusFailed, r.Status, logText(r))
+		assert.Len(t, calls(f.exec, "restic", "backup"), 1, "WAL 被回收属于运行期错误，多行输出后也不得误降级")
+	})
+
 	t.Run("降级全量也失败时整次运行失败、不留快照且保留上一份已提交清单", func(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 7)
