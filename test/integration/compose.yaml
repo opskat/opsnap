@@ -70,15 +70,45 @@ services:
     networks: [verify]
 
   postgres:
-    image: ${IT_POSTGRES_IMAGE:-postgres:18.4-alpine}
+    image: ${IT_POSTGRES_IMAGE:-postgres:18.4-bookworm}
     environment:
       POSTGRES_PASSWORD: ${IT_PG_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: "--locale=C.UTF-8 --encoding=UTF8"
+    # Debian bookworm（glibc）与 opsnap/runner 一致；补充内网 replication 连接规则、物理增量参数与自定义表空间测试目录
+    entrypoint:
+      - "sh"
+      - "-c"
+      - |
+        install -d -o postgres -g postgres -m 0700 /tmp/it-custom-ts
+        cat <<'EOF' > /docker-entrypoint-initdb.d/10-replication-hba.sh
+        #!/bin/sh
+        set -eu
+        echo "host replication all all scram-sha-256" >> "$$PGDATA/pg_hba.conf"
+        EOF
+        chmod +x /docker-entrypoint-initdb.d/10-replication-hba.sh
+        exec docker-entrypoint.sh "$$@"
+      - "--"
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=replica"
+      - "-c"
+      - "summarize_wal=on"
+      - "-c"
+      - "wal_keep_size=128MB"
+      - "-c"
+      - "checkpoint_timeout=30s"
+      - "-c"
+      - "checkpoint_completion_target=0.1"
+      - "-c"
+      - "max_wal_senders=10"
     networks: [inner, edge]
 
   postgres-scratch:
-    image: ${IT_POSTGRES_IMAGE:-postgres:18.4-alpine}
+    image: ${IT_POSTGRES_IMAGE:-postgres:18.4-bookworm}
     environment:
       POSTGRES_PASSWORD: ${IT_PG_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: "--locale=C.UTF-8 --encoding=UTF8"
     networks: [verify]
 
   redis:
@@ -127,6 +157,7 @@ services:
       IT_REDIS_PASSWORD: ${IT_REDIS_PASSWORD:?}
       IT_MONGO_PASSWORD: ${IT_MONGO_PASSWORD:?}
     volumes:
+      - opsnap-data:/opsnap-data
       - nas:/nas
       - files-seed:/seed/files
       - redis-scratch:/scratch/redis

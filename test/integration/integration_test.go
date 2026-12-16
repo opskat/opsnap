@@ -73,6 +73,7 @@ func TestIntegration(t *testing.T) {
 	t.Run("midway_failure", s.testMidwayFailure)
 	t.Run("missing_marker", s.testMissingMarker)
 	t.Run("sftp", s.testSFTP)
+	t.Run("postgres_physical", s.testPostgresPhysical)
 }
 
 func socksHop(t testing.TB) hopInput {

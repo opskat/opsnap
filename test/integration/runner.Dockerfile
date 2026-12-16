@@ -11,8 +11,14 @@ COPY test/integration ./test/integration
 RUN CGO_ENABLED=0 go test -c -tags integration -o /out/opsnap-it.test ./test/integration
 
 FROM ${OPSNAP_IMAGE}
-# 测试要在共享卷里建目录、改属主，并读取 opsnap 用户写下的仓库文件
+# 测试要在共享卷里建目录、改属主，并读取 opsnap 用户写下的仓库文件；
+# 同时安装与源库主版本（PostgreSQL 18）和 glibc（Debian bookworm）一致的服务端与 pg_combinebackup 二进制，
+# 供物理增量恢复测试合并备份链并启动隔离的临时 PostgreSQL 实例。
 USER root
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-18 \
+ && rm -rf /var/lib/apt/lists/*
+ENV PATH="${PATH}:/usr/lib/postgresql/18/bin"
 COPY --from=build /out/opsnap-it.test /usr/local/bin/opsnap-it.test
 WORKDIR /tmp
 HEALTHCHECK NONE
