@@ -586,39 +586,65 @@ func (s *suite) testPGPhysicalAutoFullFallback(t *testing.T) {
 		t.Fatalf("summarize_wal=off 降级警告原因应提及 summarize_wal，实际 %q", runOff.Reason)
 	}
 
-	// 4c. WAL Summary 缺失（summarize_wal=on 但覆盖上一份备份 Start-LSN 的 WAL Summary 已过期清理）触发自动全量
+	// 4c. WAL Summary 覆盖存在缺口（summarize_wal=on 但存在未覆盖空洞）触发自动全量
 	pgSetSystemParam(t, hostPostgres, "summarize_wal", "on")
 	pgWaitWALSummaryReady(t, hostPostgres)
 	_, fullBeforeExpire := s.backupPGPhysicalOne(t, job.ID, "success")
 	admin := pgConnect(t, hostPostgres, "postgres")
-	var afterBackupLSN string
-	check(t, admin.QueryRow(context.Background(), "SELECT pg_current_wal_lsn()::text").Scan(&afterBackupLSN), "读取备份后 LSN")
 
-	// 将 wal_summary_keep_time 缩短为最小值 1min，先切一次 WAL 让新检查点越过 afterBackupLSN，
-	// 随后每 5 秒触发一次小事务与 CHECKPOINT，等待 PG 18 自身清理掉覆盖该备份的旧 WAL Summary
-	pgSetSystemParam(t, hostPostgres, "wal_summary_keep_time", "1min")
-	t.Cleanup(func() { pgResetSystemParam(t, hostPostgres, "wal_summary_keep_time") })
-	pgExec(t, admin, "SELECT pg_switch_wal()", "CHECKPOINT")
-	deadline := time.Now().Add(2 * time.Minute)
-	var expired bool
-	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, err := admin.Exec(ctx, "SELECT pg_current_xact_id()")
-		if err == nil {
-			_, err = admin.Exec(ctx, "CHECKPOINT")
+	// 通过关闭 summarize_wal 期间切 WAL + CHECKPOINT，再重新开启 summarize_wal 切 WAL + CHECKPOINT，
+	// 确定性构造真实 WAL Summary 覆盖空洞（不依赖等待 wal_summary_keep_time 过期清理）
+	pgSetSystemParam(t, hostPostgres, "summarize_wal", "off")
+	waitFor(t, "PostgreSQL WAL Summarizer 退出", 30*time.Second, func(ctx context.Context) error {
+		var pid int
+		if err := admin.QueryRow(ctx, "SELECT COALESCE(summarizer_pid, 0) FROM pg_get_wal_summarizer_state()").Scan(&pid); err != nil {
+			return err
 		}
-		if err == nil {
-			err = admin.QueryRow(ctx, `SELECT COALESCE(MIN(start_lsn) > $1::pg_lsn, true) FROM pg_available_wal_summaries()`, afterBackupLSN).Scan(&expired)
+		if pid != 0 {
+			return fmt.Errorf("WAL Summarizer 仍在运行（pid=%d）", pid)
 		}
-		cancel()
-		check(t, err, "检查 WAL Summary 过期清理状态")
-		if expired {
-			break
+		return nil
+	})
+	var afterBackupLSN string
+	check(t, admin.QueryRow(context.Background(), "SELECT pg_current_wal_lsn()::text").Scan(&afterBackupLSN), "读取关闭 summarize_wal 时的 LSN")
+	pgExec(t, admin, "SELECT pg_current_xact_id()", "SELECT pg_switch_wal()", "CHECKPOINT")
+
+	pgSetSystemParam(t, hostPostgres, "summarize_wal", "on")
+	waitFor(t, "PostgreSQL WAL Summarizer 启动", 30*time.Second, func(ctx context.Context) error {
+		var pid int
+		if err := admin.QueryRow(ctx, "SELECT COALESCE(summarizer_pid, 0) FROM pg_get_wal_summarizer_state()").Scan(&pid); err != nil {
+			return err
 		}
-		time.Sleep(5 * time.Second)
-	}
-	if !expired {
-		t.Fatalf("等待 2 分钟后覆盖 %s 之前的 WAL Summary 仍未过期清理", afterBackupLSN)
+		if pid == 0 {
+			return errors.New("WAL Summarizer 尚未启动")
+		}
+		return nil
+	})
+	pgExec(t, admin, "SELECT pg_current_xact_id()", "SELECT pg_switch_wal()", "CHECKPOINT")
+	pgWaitWALSummaryReady(t, hostPostgres)
+
+	// 校验 summarize_wal=on 且 pg_available_wal_summaries() 在 afterBackupLSN 处确实存在覆盖空洞：
+	// 既有位于 afterBackupLSN 之后的新摘要，又没有任何摘要跨过 afterBackupLSN，从而无法从上次备份起点连续覆盖到最新摘要末尾
+	var hasGap bool
+	check(t, admin.QueryRow(context.Background(), `SELECT
+		current_setting('summarize_wal') = 'on'
+		AND EXISTS (SELECT 1 FROM pg_available_wal_summaries() WHERE start_lsn > $1::pg_lsn)
+		AND NOT EXISTS (SELECT 1 FROM pg_available_wal_summaries() WHERE start_lsn <= $1::pg_lsn AND end_lsn > $1::pg_lsn)`,
+		afterBackupLSN,
+	).Scan(&hasGap), "校验 WAL Summary 缺口")
+	if !hasGap {
+		var summaries []string
+		rows, rerr := admin.Query(context.Background(), "SELECT tli::text || ':' || start_lsn::text || '-' || end_lsn::text FROM pg_available_wal_summaries() ORDER BY tli, start_lsn")
+		if rerr == nil {
+			for rows.Next() {
+				var item string
+				if rows.Scan(&item) == nil {
+					summaries = append(summaries, item)
+				}
+			}
+			rows.Close()
+		}
+		t.Fatalf("未能构造覆盖 %s 的真实 WAL Summary 缺口，当前摘要：%v", afterBackupLSN, summaries)
 	}
 
 	runGap, fullAfterGap := s.backupPGPhysicalOne(t, job.ID, "success")
@@ -630,8 +656,7 @@ func (s *suite) testPGPhysicalAutoFullFallback(t *testing.T) {
 		t.Fatalf("WAL Summary 缺失降级日志应说明 WAL Summary 原因：\n%s", log)
 	}
 
-	// 验证恢复默认 wal_summary_keep_time 后紧接着可以正常增量
-	pgResetSystemParam(t, hostPostgres, "wal_summary_keep_time")
+	// 验证自动全量重建新链后紧接着可以正常增量
 	pgWaitWALSummaryReady(t, hostPostgres)
 	_, incRecovered := s.backupPGPhysicalOne(t, job.ID, "success")
 	if incRecovered.Physical == nil || incRecovered.Physical.Kind != "inc" || incRecovered.Physical.ParentID != fullAfterGap.ID {
@@ -1086,16 +1111,25 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// holdResticExclusiveLockNoT 以 opsnap 用户身份启动限速 1 KiB/s 的 restic check --read-data 持有真实独占锁，
+// holdResticExclusiveLockNoT 以 opsnap 用户身份经 rclone local 远端启动限速 1 KiB/s 的 restic check --read-data
+// 持有本地仓库的真实独占锁（直接访问本地路径时 restic 会忽略 --limit-download 导致极快退出），
 // 等待锁文件生效并经 restic snapshots 验证撞锁后返回释放函数；可在后台 goroutine 中安全调用。
 func holdResticExclusiveLockNoT(repoDir, password string) (func(), error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	//nolint:gosec // 测试内固定 restic 命令，密码经环境变量传入
-	cmd := exec.CommandContext(ctx, "restic", "-r", repoDir, "--no-cache", "--limit-download", "1", "check", "--read-data")
-	cmd.Env = append(os.Environ(), "RESTIC_PASSWORD="+password)
+	//nolint:gosec // 测试内固定 restic 命令，密码与 rclone 配置经环境变量传入
+	cmd := exec.CommandContext(ctx, "restic", "-r", "rclone:opsnap:"+repoDir, "--no-cache", "--retry-lock", "5s", "--limit-download", "1", "check", "--read-data")
+	cmd.Env = append(os.Environ(),
+		"RESTIC_PASSWORD="+password,
+		"HOME=/home/opsnap",
+		"RCLONE_CONFIG=/dev/null",
+		"RCLONE_CONFIG_OPSNAP_TYPE=local",
+		"RCLONE_BWLIMIT=1k",
+	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: opsnapUID, Gid: opsnapUID},
+		Setpgid:    true,
 	}
+	cmd.WaitDelay = 2 * time.Second
 	var stderr syncBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
@@ -1103,25 +1137,39 @@ func holdResticExclusiveLockNoT(repoDir, password string) (func(), error) {
 		return nil, fmt.Errorf("启动 restic check 持有独占锁失败：%w", err)
 	}
 
+	var stopOnce sync.Once
 	stop := func() {
-		cancel()
-		_ = cmd.Wait()
-		// 清理可能残留的锁文件，确保后续检查干净
-		unlock := exec.Command("restic", "-r", repoDir, "--no-cache", "unlock", "--remove-all") //nolint:gosec // 密码经环境变量传入
-		unlock.Env = append(os.Environ(), "RESTIC_PASSWORD="+password)
-		unlock.SysProcAttr = &syscall.SysProcAttr{
-			Credential: &syscall.Credential{Uid: opsnapUID, Gid: opsnapUID},
-		}
-		_ = unlock.Run()
+		stopOnce.Do(func() {
+			cancel()
+			if cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			_ = cmd.Wait()
+			// 清理可能残留的锁文件，确保后续检查干净
+			unlock := exec.Command("restic", "-r", repoDir, "--no-cache", "unlock", "--remove-all") //nolint:gosec // 密码经环境变量传入
+			unlock.Env = append(os.Environ(), "RESTIC_PASSWORD="+password, "HOME=/home/opsnap")
+			unlock.SysProcAttr = &syscall.SysProcAttr{
+				Credential: &syscall.Credential{Uid: opsnapUID, Gid: opsnapUID},
+			}
+			_ = unlock.Run()
+		})
 	}
 
-	// 轮询确认独占锁已真正生效（普通不带 --no-lock 的 snapshots 报 already locked）
-	deadline := time.Now().Add(30 * time.Second)
+	// 先等待 <repoDir>/locks/ 出现锁文件，避免过早执行 probe 持非独占锁与 check 抢锁；
+	// 随后经普通不带 --no-lock 的 restic snapshots 确认报 already locked（整体须远小于 pgx 10s connect_timeout）
+	locksDir := filepath.Join(repoDir, "locks")
+	deadline := time.Now().Add(8 * time.Second)
 	var lastMsg string
 	for time.Now().Before(deadline) {
-		pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		entries, rerr := os.ReadDir(locksDir)
+		if rerr != nil || len(entries) == 0 {
+			lastMsg = fmt.Sprintf("locksDir err=%v count=%d checkStderr=%s", rerr, len(entries), stderr.String())
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
 		probe := exec.CommandContext(pctx, "restic", "-r", repoDir, "--no-cache", "snapshots", "--json") //nolint:gosec // 密码经环境变量传入
-		probe.Env = append(os.Environ(), "RESTIC_PASSWORD="+password)
+		probe.Env = append(os.Environ(), "RESTIC_PASSWORD="+password, "HOME=/home/opsnap")
 		probe.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{Uid: opsnapUID, Gid: opsnapUID},
 		}
@@ -1131,7 +1179,7 @@ func holdResticExclusiveLockNoT(repoDir, password string) (func(), error) {
 			return stop, nil
 		}
 		lastMsg = fmt.Sprintf("err=%v out=%s checkStderr=%s", err, out, stderr.String())
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
 	stop()
 	return nil, fmt.Errorf("等待 restic 独占锁生效超时：%s", lastMsg)
