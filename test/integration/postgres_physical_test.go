@@ -592,9 +592,12 @@ func (s *suite) testPGPhysicalAutoFullFallback(t *testing.T) {
 	_, fullBeforeExpire := s.backupPGPhysicalOne(t, job.ID, "success")
 	admin := pgConnect(t, hostPostgres, "postgres")
 
-	// 通过关闭 summarize_wal 期间切 WAL + CHECKPOINT，再重新开启 summarize_wal 切 WAL + CHECKPOINT，
-	// 确定性构造真实 WAL Summary 覆盖空洞（不依赖等待 wal_summary_keep_time 过期清理）
+	// 通过关闭 summarize_wal 期间临时将 wal_keep_size 设为 0 并连续两次切 WAL + CHECKPOINT 回收旧 WAL 段，
+	// 随后还原 wal_keep_size 并重新开启 summarize_wal 切 WAL + CHECKPOINT，
+	// 确定性构造真实 WAL Summary 覆盖空洞（避免 PG 18 从 wal_keep_size 保留的旧 WAL 自动追平）
+	t.Cleanup(func() { pgResetSystemParam(t, hostPostgres, "wal_keep_size") })
 	pgSetSystemParam(t, hostPostgres, "summarize_wal", "off")
+	pgSetSystemParam(t, hostPostgres, "wal_keep_size", "0")
 	waitFor(t, "PostgreSQL WAL Summarizer 退出", 30*time.Second, func(ctx context.Context) error {
 		var pid int
 		if err := admin.QueryRow(ctx, "SELECT COALESCE(summarizer_pid, 0) FROM pg_get_wal_summarizer_state()").Scan(&pid); err != nil {
@@ -607,8 +610,11 @@ func (s *suite) testPGPhysicalAutoFullFallback(t *testing.T) {
 	})
 	var afterBackupLSN string
 	check(t, admin.QueryRow(context.Background(), "SELECT pg_current_wal_lsn()::text").Scan(&afterBackupLSN), "读取关闭 summarize_wal 时的 LSN")
-	pgExec(t, admin, "SELECT pg_current_xact_id()", "SELECT pg_switch_wal()", "CHECKPOINT")
+	for range 2 {
+		pgExec(t, admin, "SELECT pg_current_xact_id()", "SELECT pg_switch_wal()", "CHECKPOINT")
+	}
 
+	pgResetSystemParam(t, hostPostgres, "wal_keep_size")
 	pgSetSystemParam(t, hostPostgres, "summarize_wal", "on")
 	waitFor(t, "PostgreSQL WAL Summarizer 启动", 30*time.Second, func(ctx context.Context) error {
 		var pid int
