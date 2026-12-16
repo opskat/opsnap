@@ -74,7 +74,7 @@ services:
     environment:
       POSTGRES_PASSWORD: ${IT_PG_PASSWORD:?}
       POSTGRES_INITDB_ARGS: "--locale=C.UTF-8 --encoding=UTF8"
-    # Debian bookworm（glibc）与 opsnap/runner 一致；补充内网 replication 连接规则、物理增量参数与自定义表空间测试目录
+    # Debian bookworm（glibc）与 opsnap/runner 一致；补充内网 replication 连接规则、物理增量默认配置（写入 postgresql.conf 以允许 ALTER SYSTEM 覆盖）与自定义表空间测试目录
     entrypoint:
       - "sh"
       - "-c"
@@ -84,24 +84,19 @@ services:
         #!/bin/sh
         set -eu
         echo "host replication all all scram-sha-256" >> "$$PGDATA/pg_hba.conf"
+        cat <<'CONF' >> "$$PGDATA/postgresql.conf"
+        wal_level = replica
+        summarize_wal = on
+        wal_keep_size = '128MB'
+        checkpoint_timeout = 30s
+        checkpoint_completion_target = 0.1
+        max_wal_senders = 10
+        CONF
         EOF
         chmod +x /docker-entrypoint-initdb.d/10-replication-hba.sh
         exec docker-entrypoint.sh "$$@"
       - "--"
-    command:
-      - "postgres"
-      - "-c"
-      - "wal_level=replica"
-      - "-c"
-      - "summarize_wal=on"
-      - "-c"
-      - "wal_keep_size=128MB"
-      - "-c"
-      - "checkpoint_timeout=30s"
-      - "-c"
-      - "checkpoint_completion_target=0.1"
-      - "-c"
-      - "max_wal_senders=10"
+    command: ["postgres"]
     networks: [inner, edge]
 
   postgres-scratch:

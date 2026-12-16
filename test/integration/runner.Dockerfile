@@ -4,6 +4,8 @@ ARG GO_VERSION=1.27
 ARG OPSNAP_IMAGE=opsnap-it/opsnap:latest
 
 FROM golang:${GO_VERSION}-bookworm AS build
+ARG GOPROXY="https://proxy.golang.org|https://goproxy.cn|direct"
+ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

@@ -193,9 +193,6 @@ func walSummaryCovers(info PGPhysicalInfo, manifest *pgphysical.ManifestInfo) (b
 	if manifest == nil || len(manifest.WALRanges) == 0 {
 		return false, "参考备份清单缺少 WAL-Ranges"
 	}
-	if len(info.WALSummaries) == 0 {
-		return false, "服务端当前没有可用的 WAL Summary"
-	}
 	byTLI := mergeLSNIntervals(info.WALSummaries)
 	var summarizedLSN uint64
 	if info.SummarizedLSN != "" && info.SummarizedLSN != "0/0" {
@@ -216,12 +213,31 @@ func walSummaryCovers(info PGPhysicalInfo, manifest *pgphysical.ManifestInfo) (b
 			return false, fmt.Sprintf("参考备份清单 End-LSN 无效（%s）", r.EndLSN)
 		}
 		merged := byTLI[r.Timeline]
+		if i == lastIdx {
+			var latestEnd uint64
+			if len(merged) > 0 {
+				latestEnd = merged[len(merged)-1].end
+			}
+			// PG 17/18 在参考备份刚结束且尚未发生后续检查点时，summarized_lsn 会停留在 Start-LSN（严格小于 End-LSN）；
+			// 此时只要 WAL summarizer 正在运行且同时间线不存在晚于 Start-LSN 的摘要（含新建集群尚无摘要），
+			// pg_basebackup --incremental 会自行触发检查点并连续汇总 [Start-LSN, new_redo_lsn)，可直接增量。
+			if info.SummarizerPID > 0 && info.SummarizedTLI == r.Timeline &&
+				summarizedLSN > 0 && summarizedLSN == rStart && latestEnd <= rStart {
+				lastCoveredEnd = rStart
+				continue
+			}
+		}
+		if len(info.WALSummaries) == 0 {
+			return false, "服务端当前没有可用的 WAL Summary"
+		}
 		if len(merged) == 0 {
 			return false, fmt.Sprintf("服务端缺少时间线 %d 的 WAL Summary", r.Timeline)
 		}
 		needEnd := rEnd
 		if i == lastIdx {
-			if info.SummarizedTLI == r.Timeline && summarizedLSN > needEnd {
+			if info.SummarizerPID > 0 && info.SummarizedTLI == r.Timeline && summarizedLSN > rStart {
+				needEnd = summarizedLSN
+			} else if info.SummarizedTLI == r.Timeline && summarizedLSN > needEnd {
 				needEnd = summarizedLSN
 			}
 			// 同时间线上若已有更靠后的摘要，必须从 rStart 连续覆盖到最新摘要末尾，不能存在中间空洞

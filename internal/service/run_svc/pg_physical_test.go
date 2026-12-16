@@ -623,6 +623,47 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, pgphysical.KindInc, meta.Kind)
 	})
+
+	t.Run("参考备份刚完成且无中间检查点（summarized_lsn==Start-LSN）时直接增量不误降级", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pgPhysicalJob(t, 7)
+		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-imm", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
+			Kind: pgphysical.KindFull, ChainID: "chain-imm", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
+		})...)
+		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{
+			Output: "[" + makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags) + "]",
+		})
+		callsCount := 0
+		mr := &manifestWritingRunner{
+			Fake:      f.exec,
+			manifests: [][]byte{makeTestManifest(testPGSysID, 1, "0/2500028", "0/2500100")},
+		}
+		f.withPGPhysical(func() time.Time { return baseTime.Add(time.Minute) }, mr, func(context.Context, cmdbuild.DBConn) (PGPhysicalInfo, error) {
+			callsCount++
+			return PGPhysicalInfo{
+				SystemID:      testPGSysID,
+				PGMajor:       18,
+				SummarizeWAL:  "on",
+				WALSummaries:  []PGWALSummary{{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000028"}},
+				SummarizedTLI: 1,
+				SummarizedLSN: "0/2000028",
+				SummarizerPID: 42,
+			}, nil
+		})
+		f.exec.On(executor.Match("restic", "backup"), executor.Step{Output: summary(testIncID2, 512, 256)})
+
+		r := f.run(t, j.ID, run_entity.TriggerManual)
+		require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
+		assert.Equal(t, 1, callsCount, "无需额外轮询等待即可直接执行增量")
+		backups := calls(f.exec, "restic", "backup")
+		require.Len(t, backups, 1)
+		meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		require.NoError(t, err)
+		assert.Equal(t, pgphysical.KindInc, meta.Kind)
+		assert.Equal(t, "chain-imm", meta.ChainID)
+		assert.Equal(t, testFullID1, meta.ParentID)
+	})
 }
 
 func TestPGPhysicalDowngrade(t *testing.T) {
@@ -1235,6 +1276,180 @@ func TestWALSummaryCovers(t *testing.T) {
 			SummarizedLSN: "0/3000000",
 		}, manifest)
 		assert.False(t, ok, "新时间线 2 与旧时间线切换点之间存在空洞时应判定未覆盖")
+	})
+
+	t.Run("参考备份刚结束无中间检查点时允许直接增量", func(t *testing.T) {
+		// PG 17/18 刚完成参考备份且无新检查点时，summarized_lsn 停在 Start-LSN（< End-LSN），已有摘要末尾 <= Start-LSN
+		ok, reason := walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000028"},
+			},
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/2000028",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.True(t, ok, reason)
+
+		// 新建集群尚未产生过前序检查点摘要时，pg_available_wal_summaries() 可为空
+		ok, reason = walSummaryCovers(PGPhysicalInfo{
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/2000028",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.True(t, ok, reason)
+
+		// 多时间线清单：早期时间线已连续覆盖且最后一段无中间检查点时允许直接增量
+		multiTLIManifest := &pgphysical.ManifestInfo{
+			Version:  2,
+			SystemID: testPGSysID,
+			WALRanges: []pgphysical.WALRange{
+				{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000000"},
+				{Timeline: 2, StartLSN: "0/2000000", EndLSN: "0/2000100"},
+			},
+		}
+		ok, reason = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/1000000", EndLSN: "0/2000000"},
+			},
+			SummarizedTLI: 2,
+			SummarizedLSN: "0/2000000",
+			SummarizerPID: 101,
+		}, multiTLIManifest)
+		assert.True(t, ok, reason)
+
+		// 参考备份期间发生过检查点（Start-LSN < summarized_lsn < End-LSN）且 [Start-LSN, summarized_lsn] 已连续覆盖
+		ok, reason = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/2000028", EndLSN: "0/2000060"},
+			},
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/2000060",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.True(t, ok, reason)
+	})
+
+	t.Run("无中间检查点快速路径的反向校验：不可误放行缺失、过期、空洞或异常状态", func(t *testing.T) {
+		// summarizer_pid == 0 时不可放行
+		ok, _ := walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000028"},
+			},
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/2000028",
+			SummarizerPID: 0,
+		}, manifest)
+		assert.False(t, ok, "summarizer_pid == 0 时应判定未覆盖")
+
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/2000028",
+			SummarizerPID: 0,
+		}, manifest)
+		assert.False(t, ok, "无摘要且 summarizer_pid == 0 时应判定未覆盖")
+
+		// summarized_lsn == 0/0 时不可放行（即使清单 Start-LSN 为 0/0）
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/0",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.False(t, ok, "summarized_lsn == 0/0 时应判定未覆盖")
+
+		zeroManifest := &pgphysical.ManifestInfo{
+			Version:  2,
+			SystemID: testPGSysID,
+			WALRanges: []pgphysical.WALRange{
+				{Timeline: 1, StartLSN: "0/0", EndLSN: "0/100"},
+			},
+		}
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/0",
+			SummarizerPID: 101,
+		}, zeroManifest)
+		assert.False(t, ok, "summarized_lsn == 0/0 不得匹配 Start-LSN == 0/0")
+
+		// summarized_lsn > Start-LSN 但缺少或过期了覆盖 Start-LSN 的摘要时应判定未覆盖
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000028"},
+			},
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/3000000",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.False(t, ok, "summarized_lsn > Start-LSN 但缺少后续摘要时应判定未覆盖")
+
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/2000050", EndLSN: "0/3000000"},
+			},
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/3000000",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.False(t, ok, "覆盖 Start-LSN 的摘要已过期时应判定未覆盖")
+
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000028"},
+			},
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/2000060",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.False(t, ok, "summarized_lsn 落在 (Start-LSN, End-LSN) 但缺少对应摘要时应判定未覆盖")
+
+		// Start-LSN 之后已有更晚摘要但存在空洞时不可放行
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000028"},
+				{Timeline: 1, StartLSN: "0/2000080", EndLSN: "0/3000000"},
+			},
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/2000028",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.False(t, ok, "Start-LSN 之后存在更晚摘要且有空洞时应判定未覆盖")
+
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/2000080"},
+				{Timeline: 1, StartLSN: "0/2000090", EndLSN: "0/3000000"},
+			},
+			SummarizedTLI: 1,
+			SummarizedLSN: "0/3000000",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.False(t, ok, "Start-LSN 之后摘要存在中间空洞时应判定未覆盖")
+
+		// 多时间线清单：早期时间线缺失摘要时不可因最后一段满足快速路径而放行
+		multiTLIManifest := &pgphysical.ManifestInfo{
+			Version:  2,
+			SystemID: testPGSysID,
+			WALRanges: []pgphysical.WALRange{
+				{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000000"},
+				{Timeline: 2, StartLSN: "0/2000000", EndLSN: "0/2000100"},
+			},
+		}
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			SummarizedTLI: 2,
+			SummarizedLSN: "0/2000000",
+			SummarizerPID: 101,
+		}, multiTLIManifest)
+		assert.False(t, ok, "早期时间线缺少摘要时应判定未覆盖")
+
+		// summarized_tli 与参考时间线不一致时不可走快速路径
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/1000028", EndLSN: "0/2000028"},
+			},
+			SummarizedTLI: 2,
+			SummarizedLSN: "0/2000028",
+			SummarizerPID: 101,
+		}, manifest)
+		assert.False(t, ok, "summarized_tli 与参考时间线不一致时应判定未覆盖")
 	})
 }
 

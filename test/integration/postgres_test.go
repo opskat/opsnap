@@ -93,13 +93,13 @@ func pgResetSystemParam(t testing.TB, host, name string) {
 	})
 }
 
-// pgWaitWALSummaryReady 执行一次 CHECKPOINT 并等待 PostgreSQL 18 的 WAL Summarizer 覆盖至最新检查点 LSN。
+// pgWaitWALSummaryReady 执行一次 CHECKPOINT 并等待 PostgreSQL 18 的 WAL Summarizer 覆盖至最新检查点 redo LSN。
 func pgWaitWALSummaryReady(t testing.TB, host string) {
 	t.Helper()
 	c := pgConnect(t, host, "postgres")
 	pgExec(t, c, "CHECKPOINT")
 	var targetLSN string
-	check(t, c.QueryRow(context.Background(), "SELECT checkpoint_lsn::text FROM pg_control_checkpoint()").Scan(&targetLSN), "读取 checkpoint_lsn")
+	check(t, c.QueryRow(context.Background(), "SELECT redo_lsn::text FROM pg_control_checkpoint()").Scan(&targetLSN), "读取 redo_lsn")
 	waitFor(t, "PostgreSQL WAL Summary 覆盖 "+targetLSN, 60*time.Second, func(ctx context.Context) error {
 		var ready bool
 		err := c.QueryRow(ctx, `SELECT
