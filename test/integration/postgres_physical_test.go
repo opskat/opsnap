@@ -1069,6 +1069,23 @@ func setPGParamNoT(host, password, name, value string) error {
 	return fmt.Errorf("等待 PostgreSQL 参数 %s=%s 生效超时", name, value)
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // holdResticExclusiveLockNoT 以 opsnap 用户身份启动限速 1 KiB/s 的 restic check --read-data 持有真实独占锁，
 // 等待锁文件生效并经 restic snapshots 验证撞锁后返回释放函数；可在后台 goroutine 中安全调用。
 func holdResticExclusiveLockNoT(repoDir, password string) (func(), error) {
@@ -1079,7 +1096,7 @@ func holdResticExclusiveLockNoT(repoDir, password string) (func(), error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: opsnapUID, Gid: opsnapUID},
 	}
-	var stderr bytes.Buffer
+	var stderr syncBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		cancel()

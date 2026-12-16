@@ -26,6 +26,8 @@ func (s *jobSvc) assemble(_ context.Context, old *job_entity.Job, in *jobapi.Job
 	fullIntervalDays := job_entity.DefaultFullIntervalDays
 	if in.Advanced.FullIntervalDays != nil {
 		fullIntervalDays = *in.Advanced.FullIntervalDays
+	} else if old != nil {
+		fullIntervalDays = old.FullIntervalDays
 	}
 	j := &job_entity.Job{
 		Name:       strings.TrimSpace(in.Name),

@@ -144,8 +144,10 @@ func ParseTags(tags []string) (Meta, bool, error) {
 			if seen[tagPrefixKind] > 1 {
 				meta.Kind = ""
 				errs = append(errs, errors.New("重复的 pg-kind 标签"))
-			} else {
+			} else if v == KindFull || v == KindInc {
 				meta.Kind = v
+			} else {
+				errs = append(errs, fmt.Errorf("无效的物理备份类型：%q", v))
 			}
 		case strings.HasPrefix(t, tagPrefixChain):
 			isPhysical = true

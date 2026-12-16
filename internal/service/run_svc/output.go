@@ -218,7 +218,7 @@ func parseRepoSnapshots(out []byte) ([]repoSnapshot, error) {
 		}
 		for _, t := range s.Tags {
 			if v, ok := strings.CutPrefix(t, "run:"); ok {
-				if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 					snap.runID = n
 				}
 			}

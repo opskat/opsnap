@@ -6,6 +6,7 @@ import {
   buildInput,
   connReady,
   emptyJobForm,
+  errorKeysOf,
   fieldErrorsOf,
   formFromItem,
   jobTarget,
@@ -160,6 +161,21 @@ describe("备份方式与全量间隔", () => {
   it("高级标题行显示全量间隔；0 写成不自动全量", () => {
     expect(advancedSummary(pgPhysical())).toMatch(/每 7 天全量$/);
     expect(advancedSummary(pgPhysical({ full_interval_days: "0" }))).toMatch(/不自动全量$/);
+  });
+
+  it("切换备份方式或数据源时清理不再生效字段的校验错误", () => {
+    expect(errorKeysOf("backup_mode")).toEqual(
+      expect.arrayContaining(["backup_mode", "databases", "advanced.extra_args", "advanced.full_interval_days"])
+    );
+    expect(errorKeysOf("source_type")).toEqual(
+      expect.arrayContaining([
+        "source_type",
+        "backup_mode",
+        "databases",
+        "advanced.extra_args",
+        "advanced.full_interval_days",
+      ])
+    );
   });
 });
 

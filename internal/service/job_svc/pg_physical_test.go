@@ -125,11 +125,30 @@ func TestPostgresPhysicalConfigAndPreservation(t *testing.T) {
 		backOK := backBad
 		backOK.Databases = upd2.Databases
 		backOK.Advanced.ExtraArgs = upd2.Advanced.ExtraArgs
+		// 前端切回逻辑导出时会省略 full_interval_days，后端必须保留原值（14）而不是重置为 7
+		backOK.Advanced.FullIntervalDays = nil
 		upd3, err := f.svc.Update(f.ctx, jobapi.NewUpdateRequest(created.ID, &backOK))
 		require.NoError(t, err)
 		assert.Equal(t, jobapi.BackupModeLogical, upd3.BackupMode)
 		assert.Equal(t, []string{"app", "orders"}, upd3.Databases)
 		assert.Equal(t, []string{"--no-owner", "--verbose"}, upd3.Advanced.ExtraArgs)
+		require.NotNil(t, upd3.Advanced.FullIntervalDays)
+		assert.Equal(t, 14, *upd3.Advanced.FullIntervalDays, "切回逻辑导出且未传 full_interval_days 时应保留原值")
+
+		// 全量间隔为 0 的物理任务在切回逻辑并省略 full_interval_days 时同样应保留 0
+		zeroPhys := phys2
+		zeroPhys.Advanced.FullIntervalDays = ptr(0)
+		updZero, err := f.svc.Update(f.ctx, jobapi.NewUpdateRequest(created.ID, &zeroPhys))
+		require.NoError(t, err)
+		require.NotNil(t, updZero.Advanced.FullIntervalDays)
+		assert.Equal(t, 0, *updZero.Advanced.FullIntervalDays)
+
+		backFromZero := backOK
+		backFromZero.Advanced.FullIntervalDays = nil
+		updZeroBack, err := f.svc.Update(f.ctx, jobapi.NewUpdateRequest(created.ID, &backFromZero))
+		require.NoError(t, err)
+		require.NotNil(t, updZeroBack.Advanced.FullIntervalDays)
+		assert.Equal(t, 0, *updZeroBack.Advanced.FullIntervalDays, "全量间隔为 0 的任务切回逻辑省略字段时不应被重置为 7")
 	})
 }
 

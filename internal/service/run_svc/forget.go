@@ -85,7 +85,7 @@ func partitionJobSnapshots(ctx context.Context, snaps []repoSnapshot, currentRun
 	var part snapshotPartition
 	statusCache := make(map[int64]string)
 	for _, sn := range snaps {
-		if sn.runID == 0 || (currentRunID > 0 && sn.runID == currentRunID) {
+		if sn.runID <= 0 || (currentRunID > 0 && sn.runID == currentRunID) {
 			part.valid = append(part.valid, sn)
 			continue
 		}

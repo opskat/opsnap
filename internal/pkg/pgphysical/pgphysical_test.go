@@ -203,6 +203,11 @@ func TestFormatAndParseTags(t *testing.T) {
 				tags:        []string{TagMode, "pg-kind:full", "pg-chain:c1", "pg-seq:1", "pg-sysid:abc", "pg-major:18"},
 				wantChainID: "c1",
 			},
+			{
+				name:        "非法的 pg-kind 不写入 Meta.Kind",
+				tags:        []string{TagMode, "pg-kind:corrupt", "pg-chain:c1", "pg-seq:1", "pg-sysid:123", "pg-major:18"},
+				wantChainID: "c1",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -212,6 +217,9 @@ func TestFormatAndParseTags(t *testing.T) {
 				assert.False(t, got.Valid)
 				assert.Error(t, got.Err)
 				assert.Equal(t, tc.wantChainID, got.ChainID)
+				if got.Kind != "" {
+					assert.Contains(t, []string{KindFull, KindInc}, got.Kind, "非法 pg-kind 不得保留在 Meta.Kind 中")
+				}
 			})
 		}
 	})
@@ -599,13 +607,14 @@ func TestMainSubcommand(t *testing.T) {
 		}
 	})
 
-	t.Run("下游 stdout 断开时迅速终止子进程、返回非零且不写 manifest 文件", func(t *testing.T) {
+	t.Run("下游 stdout 断开时迅速终止子进程、返回非零、输出错误原因且不写 manifest 文件", func(t *testing.T) {
 		t.Setenv("OPSNAP_PGPHYSICAL_TEST_HELPER", "big-stream")
 		manifestOut := filepath.Join(t.TempDir(), "captured.manifest")
 		var stderr bytes.Buffer
 
 		code := Main(os.Getenv, helperArgs(manifestOut), nil, &failAfterWriter{limit: 1024, err: errors.New("broken pipe")}, &stderr)
 		assert.NotEqual(t, 0, code)
+		assert.Contains(t, stderr.String(), "broken pipe", "流转发失败终止子进程时必须把错误原因输出到 stderr")
 		_, err := os.Stat(manifestOut)
 		assert.True(t, os.IsNotExist(err))
 	})

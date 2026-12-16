@@ -21,6 +21,7 @@ import (
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/executor"
 	"github.com/opskat/opsnap/internal/pkg/pgphysical"
+	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 	"github.com/opskat/opsnap/internal/repository/run_repo"
 )
@@ -1211,5 +1212,99 @@ func TestWALSummaryCovers(t *testing.T) {
 			SummarizedLSN: "0/3000000",
 		}, manifest)
 		assert.True(t, ok, reason)
+
+		// 新时间线存在中间空洞时应判定未覆盖
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/2000200"},
+				{Timeline: 2, StartLSN: "0/2000200", EndLSN: "0/2500000"},
+				{Timeline: 2, StartLSN: "0/2600000", EndLSN: "0/3000000"},
+			},
+			SummarizedTLI: 2,
+			SummarizedLSN: "0/3000000",
+		}, manifest)
+		assert.False(t, ok, "新时间线 2 存在中间空洞时应判定未覆盖")
+
+		// 新时间线起始点晚于旧时间线末尾（跨切换点缺失）时应判定未覆盖
+		ok, _ = walSummaryCovers(PGPhysicalInfo{
+			WALSummaries: []PGWALSummary{
+				{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/2000200"},
+				{Timeline: 2, StartLSN: "0/2500000", EndLSN: "0/3000000"},
+			},
+			SummarizedTLI: 2,
+			SummarizedLSN: "0/3000000",
+		}, manifest)
+		assert.False(t, ok, "新时间线 2 与旧时间线切换点之间存在空洞时应判定未覆盖")
 	})
+}
+
+func TestPGPhysicalManifestRespectsMasterKeyRotationLock(t *testing.T) {
+	f := setupRunTest(t)
+	j := f.pgPhysicalJob(t, 7)
+
+	// 模拟主密钥轮换正在进行：持有 secret.BeginRotate() 排他锁
+	endRotate := secret.BeginRotate()
+
+	stageDone := make(chan error, 1)
+	go func() {
+		rec := &job_entity.JobPGManifest{
+			JobID:      j.ID,
+			SnapshotID: testFullID1,
+			ChainID:    "ch-rotate",
+			Seq:        1,
+			SystemID:   testPGSysID,
+			PGMajor:    18,
+			Createtime: 100,
+			Updatetime: 100,
+		}
+		stageDone <- stagePGManifest(f.ctx, rec, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+	}()
+
+	select {
+	case err := <-stageDone:
+		endRotate()
+		t.Fatalf("主密钥轮换期间不应提前加密并暂存清单（err=%v）", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 轮换切换为新主密钥并释放锁后，暂存清单应使用新主密钥加密落库
+	newSec, err := secret.New("rotated-master-key-for-pg-manifest")
+	require.NoError(t, err)
+	oldSec := secret.Default()
+	secret.SetDefault(newSec)
+	t.Cleanup(func() { secret.SetDefault(oldSec) })
+	endRotate()
+
+	require.NoError(t, <-stageDone)
+	require.NoError(t, job_repo.Job().CommitPGManifest(f.ctx, j.ID, testFullID1, 110))
+
+	got, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, j.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	raw, err := got.DecodeManifest()
+	require.NoError(t, err, "轮换结束后落库的清单应可由新主密钥解密")
+	assert.Contains(t, string(raw), testPGSysID)
+
+	// 验证读取并解密已提交清单也受主密钥轮换锁保护
+	endRotate2 := secret.BeginRotate()
+	loadDone := make(chan *committedPGManifest, 1)
+	loadErr := make(chan error, 1)
+	go func() {
+		loaded, lerr := loadCommittedPGManifest(f.ctx, j.ID)
+		loadErr <- lerr
+		loadDone <- loaded
+	}()
+	select {
+	case lerr := <-loadErr:
+		endRotate2()
+		t.Fatalf("主密钥轮换期间不应提前读取并解密已提交清单（err=%v）", lerr)
+	case <-time.After(80 * time.Millisecond):
+	}
+	endRotate2()
+
+	require.NoError(t, <-loadErr)
+	loaded := <-loadDone
+	require.NotNil(t, loaded)
+	require.NoError(t, loaded.decodeErr)
+	assert.Contains(t, string(loaded.raw), testPGSysID)
 }

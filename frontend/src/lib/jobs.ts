@@ -239,6 +239,10 @@ export function errorKeysOf(formKey: keyof JobForm): string[] {
       return ["advanced.extra_args"];
     case "full_interval_days":
       return ["advanced.full_interval_days"];
+    case "backup_mode":
+      return ["backup_mode", "databases", "advanced.extra_args", "advanced.full_interval_days"];
+    case "source_type":
+      return ["source_type", "backup_mode", "databases", "advanced.extra_args", "advanced.full_interval_days"];
     case "conn_mode":
       return ["conn_mode", "server_id", "db_host", "db_port"];
     default:

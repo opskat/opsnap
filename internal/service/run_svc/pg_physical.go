@@ -21,6 +21,7 @@ import (
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/pgphysical"
+	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 )
 
@@ -204,6 +205,7 @@ func walSummaryCovers(info PGPhysicalInfo, manifest *pgphysical.ManifestInfo) (b
 	}
 
 	lastIdx := len(manifest.WALRanges) - 1
+	var lastCoveredEnd uint64
 	for i, r := range manifest.WALRanges {
 		rStart, err := pgphysical.ParseLSN(r.StartLSN)
 		if err != nil {
@@ -231,6 +233,9 @@ func walSummaryCovers(info PGPhysicalInfo, manifest *pgphysical.ManifestInfo) (b
 		for _, iv := range merged {
 			if iv.start <= rStart && iv.end >= needEnd {
 				covered = true
+				if i == lastIdx {
+					lastCoveredEnd = iv.end
+				}
 				break
 			}
 		}
@@ -239,12 +244,26 @@ func walSummaryCovers(info PGPhysicalInfo, manifest *pgphysical.ManifestInfo) (b
 		}
 	}
 
-	// 若已切换至新时间线，验证新时间线的 WAL Summary 也覆盖到了当前已汇总 LSN
+	// 若已切换至新时间线，验证新时间线的 WAL Summary 从旧时间线覆盖末尾起连续覆盖到当前已汇总 LSN（不允许空洞）
 	lastTLI := manifest.WALRanges[lastIdx].Timeline
 	if info.SummarizedTLI > 0 && info.SummarizedTLI != lastTLI && summarizedLSN > 0 {
 		merged := byTLI[info.SummarizedTLI]
-		if len(merged) == 0 || merged[len(merged)-1].end < summarizedLSN {
-			return false, fmt.Sprintf("服务端新时间线 %d 的 WAL Summary 未覆盖至 %s", info.SummarizedTLI, info.SummarizedLSN)
+		if len(merged) == 0 {
+			return false, fmt.Sprintf("服务端新时间线 %d 缺少 WAL Summary", info.SummarizedTLI)
+		}
+		needNewEnd := summarizedLSN
+		if latestEnd := merged[len(merged)-1].end; latestEnd > needNewEnd {
+			needNewEnd = latestEnd
+		}
+		covered := false
+		for _, iv := range merged {
+			if iv.start <= lastCoveredEnd && iv.end >= needNewEnd {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false, fmt.Sprintf("服务端新时间线 %d 的 WAL Summary 未连续覆盖至 %s", info.SummarizedTLI, info.SummarizedLSN)
 		}
 	}
 	return true, ""
@@ -284,8 +303,43 @@ type pgPhysicalPlan struct {
 	logMsg string
 	// isDowngrade 本次从增量降级为全量（用于决定日志级别）
 	isDowngrade bool
+	// walSummaryInsufficient 因 WAL Summary 尚未覆盖而降级（用于判断是否值得短暂等待 WAL summarizer 落盘）
+	walSummaryInsufficient bool
 	// warning 持久性配置失效（summarize_wal=off）降级时产生的运行告警
 	warning string
+}
+
+// committedPGManifest 在主密钥轮换读锁保护下原子读取并解密的已提交清单
+type committedPGManifest struct {
+	rec       *job_entity.JobPGManifest
+	raw       []byte
+	decodeErr error
+}
+
+// loadCommittedPGManifest 与主密钥轮换互斥地读取并解密任务最新一份已提交清单，
+// 避免在读出密文与解密之间被主密钥轮换替换导致误判清单损坏。
+func loadCommittedPGManifest(ctx context.Context, jobID int64) (*committedPGManifest, error) {
+	endRead := secret.BeginWrite()
+	defer endRead()
+	rec, err := job_repo.Job().LatestCommittedPGManifest(ctx, jobID)
+	if err != nil || rec == nil {
+		return nil, err
+	}
+	raw, decErr := rec.DecodeManifest()
+	return &committedPGManifest{rec: rec, raw: raw, decodeErr: decErr}, nil
+}
+
+// stagePGManifest 与主密钥轮换互斥地加密并暂存物理备份清单，避免写入已被轮换淘汰的旧主密钥密文。
+func stagePGManifest(ctx context.Context, rec *job_entity.JobPGManifest, rawManifest []byte) error {
+	endWrite := secret.BeginWrite()
+	defer endWrite()
+	if err := rec.SetManifest(rawManifest); err != nil {
+		return fmt.Errorf("加密压缩备份清单失败：%w", err)
+	}
+	if err := job_repo.Job().StagePGManifest(ctx, rec); err != nil {
+		return fmt.Errorf("暂存备份清单失败：%w", err)
+	}
+	return nil
 }
 
 // newChainID 生成新的物理备份链标识（满足 pgphysical 链标识格式要求）
@@ -324,7 +378,7 @@ func choosePGPhysicalPlan(
 	fullIntervalDays int,
 	info PGPhysicalInfo,
 	validSnaps []repoSnapshot,
-	committed *job_entity.JobPGManifest,
+	loaded *committedPGManifest,
 ) (pgPhysicalPlan, error) {
 	physNodes := make(map[string]pgphysical.Meta)
 	snapByID := make(map[string]repoSnapshot)
@@ -343,9 +397,10 @@ func choosePGPhysicalPlan(
 	}
 
 	// 3（前置检查）：本地没有已提交的上一份清单 → 全量，开新链
-	if committed == nil {
+	if loaded == nil || loaded.rec == nil {
 		return newFullPlan(now, info, "增量不可用，已改做全量：本地没有可用的上一份备份清单", true, "")
 	}
+	committed := loaded.rec
 
 	// 2. 集群标识或 PostgreSQL 主版本与已有链不一致 → 全量，开新链
 	if committed.SystemID != info.SystemID || committed.PGMajor != info.PGMajor {
@@ -374,12 +429,12 @@ func choosePGPhysicalPlan(
 			fmt.Sprintf("增量不可用，已改做全量：上一份物理快照 %s 的祖先链不完整（%v）", committed.SnapshotID, chain.Err),
 			true, "")
 	}
-	rawPrev, err := committed.DecodeManifest()
-	if err != nil {
+	if loaded.decodeErr != nil {
 		return newFullPlan(now, info,
-			fmt.Sprintf("增量不可用，已改做全量：解密解压上一份备份清单失败（%v）", err),
+			fmt.Sprintf("增量不可用，已改做全量：解密解压上一份备份清单失败（%v）", loaded.decodeErr),
 			true, "")
 	}
+	rawPrev := loaded.raw
 	prevInfo, err := pgphysical.ParseManifest(rawPrev)
 	if err != nil {
 		return newFullPlan(now, info,
@@ -409,7 +464,13 @@ func choosePGPhysicalPlan(
 		return newFullPlan(now, info, warnSummarizeWALOff, true, warnSummarizeWALOff)
 	}
 	if ok, reason := walSummaryCovers(info, prevInfo); !ok {
-		return newFullPlan(now, info, fmt.Sprintf("增量不可用，已改做全量：%s", reason), true, "")
+		plan, ferr := newFullPlan(now, info, fmt.Sprintf("增量不可用，已改做全量：%s", reason), true, "")
+		if ferr != nil {
+			return pgPhysicalPlan{}, ferr
+		}
+		plan.walSummaryInsufficient = true
+		plan.prevManifestInfo = prevInfo
+		return plan, nil
 	}
 
 	return pgPhysicalPlan{
@@ -482,7 +543,7 @@ func (e *execution) exportPGPhysical(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("校验现有快照状态失败：%w", err)
 	}
 
-	committed, err := job_repo.Job().LatestCommittedPGManifest(ctx, e.job.ID)
+	committed, err := loadCommittedPGManifest(ctx, e.job.ID)
 	if err != nil {
 		return "", fmt.Errorf("读取本地备份清单失败：%w", err)
 	}
@@ -552,41 +613,22 @@ func (e *execution) exportPGPhysical(ctx context.Context) (string, error) {
 	return fullPlan.warning, nil
 }
 
-// decodeValidManifest 解密并解析已提交清单；失败时返回 nil（由 choosePGPhysicalPlan 负责降级日志）
-func decodeValidManifest(m *job_entity.JobPGManifest) *pgphysical.ManifestInfo {
-	if m == nil {
-		return nil
-	}
-	raw, err := m.DecodeManifest()
-	if err != nil {
-		return nil
-	}
-	info, err := pgphysical.ParseManifest(raw)
-	if err != nil {
-		return nil
-	}
-	return info
-}
-
 // selectPGPhysicalPlan 执行全量/增量选择；若真实 PG 的 WAL summarizer 刚落后于参考备份，短暂等待后重查一次
 func (e *execution) selectPGPhysicalPlan(
 	ctx context.Context,
 	dbConn cmdbuild.DBConn,
 	info PGPhysicalInfo,
 	validSnaps []repoSnapshot,
-	committed *job_entity.JobPGManifest,
+	committed *committedPGManifest,
 ) (PGPhysicalInfo, pgPhysicalPlan, error) {
 	plan, err := choosePGPhysicalPlan(e.now(), e.job.FullIntervalDays, info, validSnaps, committed)
 	if err != nil {
 		return info, pgPhysicalPlan{}, err
 	}
-	if !plan.isDowngrade || plan.warning != "" || committed == nil {
+	if !plan.walSummaryInsufficient || plan.prevManifestInfo == nil {
 		return info, plan, nil
 	}
-	prevInfo := decodeValidManifest(committed)
-	if prevInfo == nil {
-		return info, plan, nil
-	}
+	prevInfo := plan.prevManifestInfo
 	for range walSummarizerWaitAttempts {
 		if !isSummarizerCatchingUp(info, prevInfo) {
 			break
@@ -689,11 +731,8 @@ func (e *execution) runPGPhysicalBackup(
 		Createtime: nowUnix,
 		Updatetime: nowUnix,
 	}
-	if err := rec.SetManifest(rawManifest); err != nil {
-		return false, outTail, fmt.Errorf("加密压缩备份清单失败：%w", err)
-	}
-	if err := job_repo.Job().StagePGManifest(ctx, rec); err != nil {
-		return false, outTail, fmt.Errorf("暂存备份清单失败：%w", err)
+	if err := stagePGManifest(ctx, rec, rawManifest); err != nil {
+		return false, outTail, err
 	}
 	e.stagedManifestSnapID = snapID
 	return false, outTail, nil

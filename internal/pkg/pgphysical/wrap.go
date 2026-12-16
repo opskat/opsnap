@@ -84,6 +84,11 @@ func Main(getenv func(string) string, args []string, stdin io.Reader, stdout, st
 
 	waitErr := cmd.Wait()
 	if waitErr != nil {
+		// 下游写入失败、tar 头损坏或清单超限等包装器自身中止原因必须输出到 stderr，
+		// 避免子进程被 cancel() 终止后丢失真实报错（子进程自行异常退出导致的截断/缺清单不重复刷屏）。
+		if copyErr != nil && !errors.Is(copyErr, ErrManifestNotFound) && !errors.Is(copyErr, io.ErrUnexpectedEOF) {
+			_, _ = fmt.Fprintf(stderr, "opsnap %s：%v\n", Subcommand, copyErr)
+		}
 		return exitCodeOf(waitErr)
 	}
 	if copyErr != nil {
