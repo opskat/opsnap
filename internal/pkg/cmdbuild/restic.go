@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -378,6 +379,29 @@ func ResticForget(r Repo, f ForgetSpec) (Cmd, error) {
 	if f.Prune {
 		extra = append(extra, "--prune")
 	}
+	return r.restic([]string{"forget"}, extra...)
+}
+
+// snapshotIDPattern 合法的 restic 快照 ID（8–64 位小写十六进制）
+var snapshotIDPattern = regexp.MustCompile(`^[0-9a-f]{8,64}$`)
+
+// ResticForgetIDs restic forget --json [--retry-lock ...] -- <快照 ID>…，按快照 ID 删除指定快照
+func ResticForgetIDs(r Repo, ids []string, retryLock time.Duration) (Cmd, error) {
+	if len(ids) == 0 {
+		return Cmd{}, errors.New("没有要删除的快照")
+	}
+	for _, id := range ids {
+		if !snapshotIDPattern.MatchString(id) {
+			return Cmd{}, fmt.Errorf("快照 ID 不合法：%q", id)
+		}
+	}
+	extra := make([]string, 0, 4+len(ids))
+	extra = append(extra, "--json")
+	if retryLock > 0 {
+		extra = append(extra, "--retry-lock", retryLock.String())
+	}
+	extra = append(extra, "--")
+	extra = append(extra, ids...)
 	return r.restic([]string{"forget"}, extra...)
 }
 

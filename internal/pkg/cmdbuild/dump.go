@@ -217,6 +217,66 @@ func redisDump(s DumpSpec) Cmd {
 	return c
 }
 
+// PgBasebackupSpec 一次 PostgreSQL 物理备份（pg_basebackup）的参数。
+// 输出采用 tar 标准输出且不压缩（交给 restic 压缩），凭据仅经环境变量 PGPASSWORD 传入。
+type PgBasebackupSpec struct {
+	Conn DBConn
+	// IncrementalManifest 上一份备份的 backup_manifest 文件路径；非空时执行增量物理备份
+	IncrementalManifest string
+	// Checkpoint 检查点模式，可选 "spread" 或 "fast"，为空时默认 "spread"
+	Checkpoint string
+}
+
+// PgBasebackup 生成 pg_basebackup 全量或增量物理备份命令。
+// 固定设置 LC_ALL=C 确保客户端消息为英文，密码仅经 PGPASSWORD 传入。
+func PgBasebackup(s PgBasebackupSpec) (Cmd, error) {
+	if s.Conn.Host == "" {
+		return Cmd{}, errors.New("缺少数据库地址")
+	}
+	if strings.HasPrefix(s.Conn.Host, "-") {
+		return Cmd{}, fmt.Errorf("数据库地址无效：%q", s.Conn.Host)
+	}
+	if err := checkPort(s.Conn.Port); err != nil {
+		return Cmd{}, err
+	}
+	if s.IncrementalManifest != "" {
+		if err := checkAbs("增量清单路径", s.IncrementalManifest); err != nil {
+			return Cmd{}, err
+		}
+	}
+	checkpoint := s.Checkpoint
+	if checkpoint == "" {
+		checkpoint = "spread"
+	}
+	if checkpoint != "spread" && checkpoint != "fast" {
+		return Cmd{}, fmt.Errorf("未知的检查点模式：%q", checkpoint)
+	}
+	args := []string{
+		"--host=" + s.Conn.Host,
+		"--port=" + strconv.Itoa(s.Conn.Port),
+	}
+	if s.Conn.User != "" {
+		args = append(args, "--username="+s.Conn.User)
+	}
+	args = append(args,
+		"--no-password",
+		"-F", "t",
+		"-D", "-",
+		"-X", "fetch",
+		"--compress=none",
+		"--checkpoint="+checkpoint,
+		"--manifest-checksums=CRC32C",
+	)
+	if s.IncrementalManifest != "" {
+		args = append(args, "--incremental="+s.IncrementalManifest)
+	}
+	envs := []string{env("LC_ALL", "C")}
+	if s.Conn.Password != "" {
+		envs = append(envs, env("PGPASSWORD", s.Conn.Password))
+	}
+	return Cmd{Name: "pg_basebackup", Args: args, Env: envs}, nil
+}
+
 // first 返回第一个元素，没有时返回空串
 func first(ss []string) string {
 	if len(ss) == 0 {
