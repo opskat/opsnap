@@ -3,8 +3,11 @@ package job_repo
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/cago-frame/cago/database/db"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 )
@@ -29,8 +32,18 @@ type JobRepo interface {
 	// MarkForgetPending 延后清理时打锚点：已经有锚点就不动（保留首次延后的时间），没有才写入 at。
 	// 「有没有锚点」由数据库判断，不用调用方内存里的值——补做可能刚把标记清掉。
 	MarkForgetPending(ctx context.Context, id int64, at int64) error
-	// Delete 只删除任务这一行，不触及存储位置里的快照
+	// Delete 删除任务及其本地 PostgreSQL 备份清单，不触及存储位置里的快照
 	Delete(ctx context.Context, id int64) error
+	// StagePGManifest 暂存一份未提交的 PostgreSQL 物理备份清单（按 job_id + snapshot_id 覆盖）
+	StagePGManifest(ctx context.Context, m *job_entity.JobPGManifest) error
+	// CommitPGManifest 提交指定快照的暂存清单，并在同一事务中清理该任务的其他旧清单
+	CommitPGManifest(ctx context.Context, jobID int64, snapshotID string, updatetime int64) error
+	// DeletePGManifest 删除指定快照的清单（用于回滚暂存清单，不影响已提交清单）
+	DeletePGManifest(ctx context.Context, jobID int64, snapshotID string) error
+	// LatestCommittedPGManifest 读取任务当前链最新一份已提交清单，不存在返回 nil
+	LatestCommittedPGManifest(ctx context.Context, jobID int64) (*job_entity.JobPGManifest, error)
+	// DeletePGManifestsByJob 删除指定任务的全部清单
+	DeletePGManifestsByJob(ctx context.Context, jobID int64) error
 	// CountByServer 每台服务器被多少个任务使用；经 SSH 的数据库和文件任务才计入
 	CountByServer(ctx context.Context) (map[int64]int, error)
 	// CountByRepo 每个存储位置被多少个任务使用
@@ -106,7 +119,67 @@ func (r *jobRepo) MarkForgetPending(ctx context.Context, id int64, at int64) err
 }
 
 func (r *jobRepo) Delete(ctx context.Context, id int64) error {
-	return db.Ctx(ctx).Where("id = ?", id).Delete(&job_entity.Job{}).Error
+	return db.Ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("job_id = ?", id).Delete(&job_entity.JobPGManifest{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ?", id).Delete(&job_entity.Job{}).Error
+	})
+}
+
+func (r *jobRepo) StagePGManifest(ctx context.Context, m *job_entity.JobPGManifest) error {
+	cp := *m
+	cp.Committed = false
+	err := db.Ctx(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "job_id"}, {Name: "snapshot_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"chain_id", "seq", "system_id", "pg_major", "manifest_enc", "committed", "updatetime",
+		}),
+	}).Create(&cp).Error
+	if err != nil {
+		return err
+	}
+	m.ID = cp.ID
+	m.Committed = false
+	return nil
+}
+
+func (r *jobRepo) CommitPGManifest(ctx context.Context, jobID int64, snapshotID string, updatetime int64) error {
+	return db.Ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&job_entity.JobPGManifest{}).
+			Where("job_id = ? AND snapshot_id = ?", jobID, snapshotID).
+			Updates(map[string]any{"committed": true, "updatetime": updatetime})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("未找到待提交的备份清单（job_id=%d, snapshot_id=%s）", jobID, snapshotID)
+		}
+		return tx.Where("job_id = ? AND snapshot_id <> ?", jobID, snapshotID).
+			Delete(&job_entity.JobPGManifest{}).Error
+	})
+}
+
+func (r *jobRepo) DeletePGManifest(ctx context.Context, jobID int64, snapshotID string) error {
+	return db.Ctx(ctx).Where("job_id = ? AND snapshot_id = ?", jobID, snapshotID).
+		Delete(&job_entity.JobPGManifest{}).Error
+}
+
+func (r *jobRepo) LatestCommittedPGManifest(ctx context.Context, jobID int64) (*job_entity.JobPGManifest, error) {
+	ret := &job_entity.JobPGManifest{}
+	err := db.Ctx(ctx).Where("job_id = ? AND committed = ?", jobID, true).
+		Order("id DESC").First(ret).Error
+	if err != nil {
+		if db.RecordNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return ret, nil
+}
+
+func (r *jobRepo) DeletePGManifestsByJob(ctx context.Context, jobID int64) error {
+	return db.Ctx(ctx).Where("job_id = ?", jobID).Delete(&job_entity.JobPGManifest{}).Error
 }
 
 func (r *jobRepo) CountByServer(ctx context.Context) (map[int64]int, error) {

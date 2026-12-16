@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
@@ -57,6 +61,37 @@ type Probe interface {
 	Diagnose(ctx context.Context, t Target) Diagnosis
 }
 
+// PGClientInfo 内置 pg_basebackup 客户端检查结果
+type PGClientInfo struct {
+	Found       bool
+	Version     string
+	Major       int
+	SupportsInc bool
+	Err         string
+}
+
+// PGPhysicalDiagnosis PostgreSQL 物理模式的前置连接诊断结果。
+// Reach 非空表示连不上，Auth 非空表示认证失败；两者都为空时其余字段填充服务端实测值。
+type PGPhysicalDiagnosis struct {
+	Reach              *ProbeError
+	Auth               *ProbeError
+	ServerMajor        int
+	ServerVersion      string
+	WALLevel           string
+	HasReplicationRole bool
+	ReplicationConnErr string   // 建立 replication=true 连接失败时的原因，空串表示成功
+	SummarizeWAL       string   // "on" | "off" | ""（PG < 17）
+	CustomTablespaces  []string // 除 pg_default、pg_global 外的自定义表空间名
+	WALKeepSizeMB      int      // pg_settings.wal_keep_size（单位 MB）；-1 表示未知（PG < 13）
+	WALKeepSizeDisplay string   // 展示值，例如 "0"、"2GB"
+	QueryErr           string   // 查询服务端参数时的意外错误
+}
+
+// PGPhysicalProbe PostgreSQL 物理备份的专属前置检查接口
+type PGPhysicalProbe interface {
+	DiagnosePGPhysical(ctx context.Context, t Target) PGPhysicalDiagnosis
+}
+
 // ProbeFor 按数据源类型取得探测实现
 type ProbeFor func(sourceType string) (Probe, error)
 
@@ -97,6 +132,64 @@ func fixCommand(sourceType, user string, missing []string) string {
 }
 
 func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+
+// pgHBAUser pg_hba.conf 的用户字段：含空白或引号时用双引号包裹
+func pgHBAUser(s string) string {
+	if s == "" || strings.ContainsAny(s, " \t\"") {
+		return quoteIdent(s)
+	}
+	return s
+}
+
+var (
+	pgClientParenMajorRe = regexp.MustCompile(`(?i)pg_basebackup\s+\([^)]*\)\s+(\d+)`)
+	pgClientDotMajorRe   = regexp.MustCompile(`\b(\d+)\.\d+`)
+)
+
+// parsePGBasebackupMajor 从 pg_basebackup --version 输出中提取主版本号
+func parsePGBasebackupMajor(out string) (int, bool) {
+	if m := pgClientParenMajorRe.FindStringSubmatch(out); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+			return v, true
+		}
+	}
+	if m := pgClientDotMajorRe.FindStringSubmatch(out); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// defaultPGClient 检查本机（容器内置）的 pg_basebackup 版本与 --incremental 支持
+func defaultPGClient(ctx context.Context) PGClientInfo {
+	if _, err := exec.LookPath("pg_basebackup"); err != nil {
+		return PGClientInfo{Found: false, Err: err.Error()}
+	}
+	verCmd := exec.CommandContext(ctx, "pg_basebackup", "--version")
+	verCmd.Env = append(os.Environ(), "LC_ALL=C")
+	verOut, err := verCmd.CombinedOutput()
+	if err != nil {
+		return PGClientInfo{Found: true, Err: fmt.Sprintf("执行 pg_basebackup --version 失败：%v", err)}
+	}
+	version := strings.TrimSpace(string(verOut))
+	major, ok := parsePGBasebackupMajor(version)
+	if !ok {
+		return PGClientInfo{Found: true, Version: version, Err: fmt.Sprintf("无法解析 pg_basebackup 版本：%s", version)}
+	}
+	helpCmd := exec.CommandContext(ctx, "pg_basebackup", "--help")
+	helpCmd.Env = append(os.Environ(), "LC_ALL=C")
+	helpOut, err := helpCmd.CombinedOutput()
+	if err != nil {
+		return PGClientInfo{Found: true, Version: version, Major: major, Err: fmt.Sprintf("执行 pg_basebackup --help 失败：%v", err)}
+	}
+	return PGClientInfo{
+		Found:       true,
+		Version:     version,
+		Major:       major,
+		SupportsInc: strings.Contains(string(helpOut), "--incremental"),
+	}
+}
 
 // asProbeError 把驱动错误归类
 func asProbeError(ctx context.Context, err error) *ProbeError {

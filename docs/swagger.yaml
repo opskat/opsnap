@@ -312,6 +312,9 @@ definitions:
         items:
           type: string
         type: array
+      full_interval_days:
+        description: PostgreSQL 物理备份全量间隔天数（0–365）；请求未传默认 7，显式传 0 表示只首次全量之后一直增量；响应始终返回具体值
+        type: integer
       timeout_sec:
         description: 超时秒数，0 表示默认 2 小时
         type: integer
@@ -319,7 +322,7 @@ definitions:
   job.CheckItem:
     properties:
       fix:
-        description: 有修复办法时给出可复制的命令，例如缺少权限时的 GRANT 语句
+        description: 有修复办法或建议设置时给出可复制的命令，例如缺少权限时的 GRANT 语句
         type: string
       key:
         type: string
@@ -328,9 +331,11 @@ definitions:
       ok:
         type: boolean
       reason:
-        description: 失败原因；成功为空
+        description: 失败原因或警告提示；正常通过为空
         type: string
       skipped:
+        type: boolean
+      warning:
         type: boolean
     type: object
   job.CreateRequest:
@@ -340,6 +345,8 @@ definitions:
       all_databases:
         type: boolean
       auth_db:
+        type: string
+      backup_mode:
         type: string
       conn_mode:
         type: string
@@ -408,6 +415,8 @@ definitions:
       all_databases:
         type: boolean
       auth_db:
+        type: string
+      backup_mode:
         type: string
       conn_mode:
         type: string
@@ -485,6 +494,8 @@ definitions:
         description: 需要处理：最近一次运行失败或有警告，或太久没有成功
         type: boolean
       auth_db:
+        type: string
+      backup_mode:
         type: string
       conn_mode:
         type: string
@@ -599,6 +610,8 @@ definitions:
       all_databases:
         type: boolean
       auth_db:
+        type: string
+      backup_mode:
         type: string
       conn_mode:
         type: string
@@ -717,6 +730,8 @@ definitions:
         type: boolean
       auth_db:
         type: string
+      backup_mode:
+        type: string
       conn_mode:
         type: string
       databases:
@@ -772,6 +787,8 @@ definitions:
       all_databases:
         type: boolean
       auth_db:
+        type: string
+      backup_mode:
         type: string
       conn_mode:
         type: string

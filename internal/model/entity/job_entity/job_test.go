@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/opskat/opsnap/internal/pkg/secret"
 )
 
 func TestDBAddr(t *testing.T) {
@@ -56,4 +58,82 @@ func TestValidateRejectsWhatDumpRejects(t *testing.T) {
 	j.DBPort = 3306
 	j.Databases = []string{"--all-databases"}
 	assert.Contains(t, fields(j), "databases")
+}
+
+func TestValidatePostgresPhysicalMode(t *testing.T) {
+	validBase := func() *Job {
+		return &Job{
+			Name: "pg", SourceType: SourcePostgres, BackupMode: BackupModePhysical,
+			ConnMode: ConnDirect, DBHost: "10.0.0.5", DBPort: 5432, DBUser: "backup",
+			RepoID: 1, ScheduleKind: "daily", ScheduleTime: "03:00",
+			RetentionPreset: "7d", TimeoutSec: DefaultTimeoutSec, Compression: CompressionAuto,
+			FullIntervalDays: DefaultFullIntervalDays,
+		}
+	}
+
+	t.Run("PostgreSQL 物理模式不需要库列表，也不校验保留的附加参数", func(t *testing.T) {
+		j := validBase()
+		j.Databases = nil
+		j.AllDatabases = false
+		j.ExtraArgs = []string{"--bad\narg"}
+		assert.True(t, j.IsPhysical())
+		assert.Empty(t, j.ValidateConfig())
+	})
+
+	t.Run("非 PostgreSQL 任务不允许物理模式", func(t *testing.T) {
+		for _, src := range []string{SourceMySQL, SourceRedis, SourceMongoDB, SourceFiles} {
+			j := validBase()
+			j.SourceType = src
+			j.BackupMode = BackupModePhysical
+			if src == SourceFiles {
+				j.ServerID = 1
+				j.Paths = []string{"/data"}
+			}
+			assert.False(t, j.IsPhysical(), src)
+			assert.True(t, j.ValidateConfig().Has("backup_mode"), src)
+		}
+	})
+
+	t.Run("非法的备份方式值归到 backup_mode", func(t *testing.T) {
+		j := validBase()
+		j.BackupMode = "incremental"
+		assert.True(t, j.ValidateConfig().Has("backup_mode"))
+	})
+
+	t.Run("全量间隔 0 到 365 合法，越界归到 advanced.full_interval_days", func(t *testing.T) {
+		for _, d := range []int{0, 1, 7, 365} {
+			j := validBase()
+			j.FullIntervalDays = d
+			assert.False(t, j.ValidateConfig().Has("advanced.full_interval_days"), d)
+		}
+		for _, d := range []int{-1, 366, 1000} {
+			j := validBase()
+			j.FullIntervalDays = d
+			assert.True(t, j.ValidateConfig().Has("advanced.full_interval_days"), d)
+		}
+	})
+}
+
+func TestJobPGManifestEncodeDecode(t *testing.T) {
+	s, err := secret.New("manifest-test-master-key")
+	require.NoError(t, err)
+	secret.SetDefault(s)
+	t.Cleanup(func() { secret.SetDefault(nil) })
+
+	raw := []byte(`{"PostgreSQL-Backup-Manifest-Version":2,"Files":[{"Path":"PG_VERSION","Size":3}]}`)
+	m := &JobPGManifest{JobID: 1, SnapshotID: "snap-1", ChainID: "chain-1", Seq: 1, SystemID: "sys-1", PGMajor: 18}
+	require.NoError(t, m.SetManifest(raw))
+	assert.NotEmpty(t, m.ManifestEnc)
+	assert.NotContains(t, m.ManifestEnc, "PG_VERSION", "清单应经过压缩和加密，不存明文")
+
+	got, err := m.DecodeManifest()
+	require.NoError(t, err)
+	assert.Equal(t, raw, got)
+
+	// 换错误的主密钥解不开
+	other, err := secret.New("other-master-key")
+	require.NoError(t, err)
+	secret.SetDefault(other)
+	_, err = m.DecodeManifest()
+	assert.Error(t, err)
 }

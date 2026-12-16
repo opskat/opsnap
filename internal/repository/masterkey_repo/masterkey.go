@@ -137,6 +137,20 @@ func (r *masterKeyRepo) Rekey(ctx context.Context, fn func(string) (string, erro
 			}
 		}
 
+		// PostgreSQL 物理备份的本地清单也使用主密钥加密，轮换时一并重加密
+		var manifests []*job_entity.JobPGManifest
+		if err := tx.Find(&manifests).Error; err != nil {
+			return err
+		}
+		for _, mf := range manifests {
+			if err := conv(&mf.ManifestEnc); err != nil {
+				return err
+			}
+			if err := tx.Model(mf).Select("manifest_enc").Updates(mf).Error; err != nil {
+				return err
+			}
+		}
+
 		var notifies []*notify_entity.Notify
 		if err := tx.Find(&notifies).Error; err != nil {
 			return err

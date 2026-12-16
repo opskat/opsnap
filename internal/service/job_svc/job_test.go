@@ -42,10 +42,11 @@ import (
 
 // fakeProbe 数据库探测替身，记录收到的目标
 type fakeProbe struct {
-	dbs       []Database
-	listErr   error
-	diagnosis Diagnosis
-	targets   []Target
+	dbs        []Database
+	listErr    error
+	diagnosis  Diagnosis
+	pgPhysical PGPhysicalDiagnosis
+	targets    []Target
 }
 
 func (f *fakeProbe) ListDatabases(_ context.Context, t Target) ([]Database, error) {
@@ -56,6 +57,11 @@ func (f *fakeProbe) ListDatabases(_ context.Context, t Target) ([]Database, erro
 func (f *fakeProbe) Diagnose(_ context.Context, t Target) Diagnosis {
 	f.targets = append(f.targets, t)
 	return f.diagnosis
+}
+
+func (f *fakeProbe) DiagnosePGPhysical(_ context.Context, t Target) PGPhysicalDiagnosis {
+	f.targets = append(f.targets, t)
+	return f.pgPhysical
 }
 
 // fakeTunnel SSH 隧道替身
@@ -80,16 +86,17 @@ func (f *fakeTunnel) open(_ context.Context, serverID int64, addr string) (strin
 }
 
 type fixture struct {
-	ctx    context.Context
-	db     *gorm.DB
-	svc    JobSvc
-	probe  *fakeProbe
-	tunnel *fakeTunnel
-	exec   *executor.Fake
-	now    time.Time
-	srvID  int64
-	repoID int64
-	mount  string
+	ctx      context.Context
+	db       *gorm.DB
+	svc      JobSvc
+	probe    *fakeProbe
+	tunnel   *fakeTunnel
+	pgClient PGClientInfo
+	exec     *executor.Fake
+	now      time.Time
+	srvID    int64
+	repoID   int64
+	mount    string
 }
 
 func setupJobTest(t *testing.T) *fixture {
@@ -117,8 +124,10 @@ func setupJobTest(t *testing.T) *fixture {
 
 	f := &fixture{
 		db: gdb, ctx: db.WithContextDB(context.Background(), gdb),
-		probe: &fakeProbe{}, tunnel: &fakeTunnel{localTo: "127.0.0.1:45678"},
-		exec: executor.NewFake(), now: time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC),
+		probe:    &fakeProbe{pgPhysical: okPGPhysicalDiagnosis()},
+		tunnel:   &fakeTunnel{localTo: "127.0.0.1:45678"},
+		pgClient: PGClientInfo{Found: true, Version: "pg_basebackup (PostgreSQL) 18.4", Major: 18, SupportsInc: true},
+		exec:     executor.NewFake(), now: time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC),
 	}
 	// 存储位置的 restic 命令一律经替身执行器，用来断言「没有执行任何命令」
 	repo_svc.RegisterRepo(repo_svc.NewRepo(f.exec, func() time.Time { return f.now }))
@@ -142,9 +151,10 @@ func setupJobTest(t *testing.T) *fixture {
 	f.repoID = f.addRepo(t, "nas", f.mount)
 
 	f.svc = NewJob(Deps{
-		Now:    func() time.Time { return f.now },
-		Tunnel: f.tunnel.open,
-		Probes: func(string) (Probe, error) { return f.probe, nil },
+		Now:      func() time.Time { return f.now },
+		Tunnel:   f.tunnel.open,
+		Probes:   func(string) (Probe, error) { return f.probe, nil },
+		PGClient: func(context.Context) PGClientInfo { return f.pgClient },
 		// 默认所有路径都存在且可读；需要别的结果时用 fixture.withPaths 覆盖
 		OpenFS: func(context.Context, int64) (Browser, func(), error) {
 			return okPaths{}, func() {}, nil

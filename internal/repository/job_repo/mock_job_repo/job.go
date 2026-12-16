@@ -41,6 +41,20 @@ func (m *MockJobRepo) EXPECT() *MockJobRepoMockRecorder {
 	return m.recorder
 }
 
+// CommitPGManifest mocks base method.
+func (m *MockJobRepo) CommitPGManifest(ctx context.Context, jobID int64, snapshotID string, updatetime int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CommitPGManifest", ctx, jobID, snapshotID, updatetime)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CommitPGManifest indicates an expected call of CommitPGManifest.
+func (mr *MockJobRepoMockRecorder) CommitPGManifest(ctx, jobID, snapshotID, updatetime any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CommitPGManifest", reflect.TypeOf((*MockJobRepo)(nil).CommitPGManifest), ctx, jobID, snapshotID, updatetime)
+}
+
 // CountByRepo mocks base method.
 func (m *MockJobRepo) CountByRepo(ctx context.Context) (map[int64]int, error) {
 	m.ctrl.T.Helper()
@@ -99,6 +113,34 @@ func (mr *MockJobRepoMockRecorder) Delete(ctx, id any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Delete", reflect.TypeOf((*MockJobRepo)(nil).Delete), ctx, id)
 }
 
+// DeletePGManifest mocks base method.
+func (m *MockJobRepo) DeletePGManifest(ctx context.Context, jobID int64, snapshotID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeletePGManifest", ctx, jobID, snapshotID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeletePGManifest indicates an expected call of DeletePGManifest.
+func (mr *MockJobRepoMockRecorder) DeletePGManifest(ctx, jobID, snapshotID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeletePGManifest", reflect.TypeOf((*MockJobRepo)(nil).DeletePGManifest), ctx, jobID, snapshotID)
+}
+
+// DeletePGManifestsByJob mocks base method.
+func (m *MockJobRepo) DeletePGManifestsByJob(ctx context.Context, jobID int64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeletePGManifestsByJob", ctx, jobID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeletePGManifestsByJob indicates an expected call of DeletePGManifestsByJob.
+func (mr *MockJobRepoMockRecorder) DeletePGManifestsByJob(ctx, jobID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeletePGManifestsByJob", reflect.TypeOf((*MockJobRepo)(nil).DeletePGManifestsByJob), ctx, jobID)
+}
+
 // Find mocks base method.
 func (m *MockJobRepo) Find(ctx context.Context, id int64) (*job_entity.Job, error) {
 	m.ctrl.T.Helper()
@@ -112,6 +154,21 @@ func (m *MockJobRepo) Find(ctx context.Context, id int64) (*job_entity.Job, erro
 func (mr *MockJobRepoMockRecorder) Find(ctx, id any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Find", reflect.TypeOf((*MockJobRepo)(nil).Find), ctx, id)
+}
+
+// LatestCommittedPGManifest mocks base method.
+func (m *MockJobRepo) LatestCommittedPGManifest(ctx context.Context, jobID int64) (*job_entity.JobPGManifest, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LatestCommittedPGManifest", ctx, jobID)
+	ret0, _ := ret[0].(*job_entity.JobPGManifest)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LatestCommittedPGManifest indicates an expected call of LatestCommittedPGManifest.
+func (mr *MockJobRepoMockRecorder) LatestCommittedPGManifest(ctx, jobID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LatestCommittedPGManifest", reflect.TypeOf((*MockJobRepo)(nil).LatestCommittedPGManifest), ctx, jobID)
 }
 
 // List mocks base method.
@@ -184,6 +241,20 @@ func (m *MockJobRepo) SetPaused(ctx context.Context, id int64, paused bool, upda
 func (mr *MockJobRepoMockRecorder) SetPaused(ctx, id, paused, updatetime any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPaused", reflect.TypeOf((*MockJobRepo)(nil).SetPaused), ctx, id, paused, updatetime)
+}
+
+// StagePGManifest mocks base method.
+func (m_2 *MockJobRepo) StagePGManifest(ctx context.Context, m *job_entity.JobPGManifest) error {
+	m_2.ctrl.T.Helper()
+	ret := m_2.ctrl.Call(m_2, "StagePGManifest", ctx, m)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// StagePGManifest indicates an expected call of StagePGManifest.
+func (mr *MockJobRepoMockRecorder) StagePGManifest(ctx, m any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StagePGManifest", reflect.TypeOf((*MockJobRepo)(nil).StagePGManifest), ctx, m)
 }
 
 // Update mocks base method.

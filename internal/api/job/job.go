@@ -16,6 +16,12 @@ const (
 	SourceFiles    = "files"
 )
 
+// PostgreSQL 备份方式
+const (
+	BackupModeLogical  = "logical"  // 逻辑导出（默认）
+	BackupModePhysical = "physical" // 物理增量（整集群）
+)
+
 // 连接方式
 const (
 	ConnSSH    = "ssh"
@@ -57,12 +63,16 @@ type AdvancedInput struct {
 	// Compression auto | max | off，空表示 auto
 	Compression string   `json:"compression"`
 	ExtraArgs   []string `json:"extra_args"`
+	// FullIntervalDays PostgreSQL 物理备份全量间隔天数（0–365）；请求未传默认 7，显式传 0 表示只首次全量之后一直增量；响应始终返回具体值
+	FullIntervalDays *int `json:"full_interval_days"`
 }
 
 // JobInput 提交的任务配置，整体保存；Create、Update、Test、Databases 请求都带这组字段。
 type JobInput struct {
 	Name       string `json:"name"`
 	SourceType string `json:"source_type"` // mysql | postgres | redis | mongodb | files
+	// BackupMode PostgreSQL 备份方式：logical（默认）| physical
+	BackupMode string `json:"backup_mode"`
 	// ServerID 经 SSH 的数据库任务和文件任务使用的服务器
 	ServerID int64  `json:"server_id"`
 	ConnMode string `json:"conn_mode"` // ssh | direct，仅数据库
@@ -91,6 +101,7 @@ type Item struct {
 	ID           int64    `json:"id"`
 	Name         string   `json:"name"`
 	SourceType   string   `json:"source_type"`
+	BackupMode   string   `json:"backup_mode"`
 	ServerID     int64    `json:"server_id"`
 	ServerName   string   `json:"server_name"`
 	ConnMode     string   `json:"conn_mode"`
@@ -162,6 +173,7 @@ type CreateRequest struct {
 	mux.Meta     `path:"/jobs" method:"POST"`
 	Name         string         `json:"name"`
 	SourceType   string         `json:"source_type"`
+	BackupMode   string         `json:"backup_mode"`
 	ServerID     int64          `json:"server_id"`
 	ConnMode     string         `json:"conn_mode"`
 	DBHost       string         `json:"db_host"`
@@ -193,6 +205,7 @@ type UpdateRequest struct {
 	ID           int64          `uri:"id" binding:"required"`
 	Name         string         `json:"name"`
 	SourceType   string         `json:"source_type"`
+	BackupMode   string         `json:"backup_mode"`
 	ServerID     int64          `json:"server_id"`
 	ConnMode     string         `json:"conn_mode"`
 	DBHost       string         `json:"db_host"`
@@ -274,6 +287,7 @@ type DatabasesRequest struct {
 	ID           int64          `json:"id"`
 	Name         string         `json:"name"`
 	SourceType   string         `json:"source_type"`
+	BackupMode   string         `json:"backup_mode"`
 	ServerID     int64          `json:"server_id"`
 	ConnMode     string         `json:"conn_mode"`
 	DBHost       string         `json:"db_host"`
@@ -320,6 +334,7 @@ type PathsRequest struct {
 	ID           int64          `json:"id"`
 	Name         string         `json:"name"`
 	SourceType   string         `json:"source_type"`
+	BackupMode   string         `json:"backup_mode"`
 	ServerID     int64          `json:"server_id"`
 	ConnMode     string         `json:"conn_mode"`
 	DBHost       string         `json:"db_host"`
@@ -342,7 +357,7 @@ type PathsRequest struct {
 
 // Input 取出提交的任务配置
 func (r *PathsRequest) Input() *JobInput {
-	return &JobInput{Name: r.Name, SourceType: r.SourceType, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
+	return &JobInput{Name: r.Name, SourceType: r.SourceType, BackupMode: r.BackupMode, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
 }
 
 // PathsResponse 列目录结果。失败不是接口错误：OK 为 false，Reason 与 Message 供面板原地显示并提供重试。
@@ -375,6 +390,7 @@ type TestRequest struct {
 	ID           int64          `json:"id"`
 	Name         string         `json:"name"`
 	SourceType   string         `json:"source_type"`
+	BackupMode   string         `json:"backup_mode"`
 	ServerID     int64          `json:"server_id"`
 	ConnMode     string         `json:"conn_mode"`
 	DBHost       string         `json:"db_host"`
@@ -395,26 +411,35 @@ type TestRequest struct {
 
 // Check 检查项的 key
 const (
-	CheckSSH     = "ssh"      // SSH 链路可达
-	CheckDBReach = "db_reach" // 数据库可达
-	CheckDBAuth  = "db_auth"  // 认证通过
-	CheckDBPrivs = "db_privs" // 权限足够导出
-	CheckPaths   = "paths"    // 目录可读
-	CheckRepo    = "repo"     // 目标存储位置可达、已挂载
+	CheckSSH            = "ssh"              // SSH 链路可达
+	CheckDBReach        = "db_reach"         // 数据库可达
+	CheckDBAuth         = "db_auth"          // 认证通过
+	CheckDBPrivs        = "db_privs"         // 权限足够导出
+	CheckPGVersion      = "pg_version"       // 服务端 PostgreSQL ≥ 17
+	CheckPGClient       = "pg_client"        // 内置 pg_basebackup 支持增量且主版本兼容
+	CheckPGWALLevel     = "pg_wal_level"     // wal_level 不为 minimal
+	CheckPGReplication  = "pg_replication"   // 复制权限与物理复制连接
+	CheckPGSummarizeWAL = "pg_summarize_wal" // summarize_wal 已开启
+	CheckPGTablespaces  = "pg_tablespaces"   // 无自定义表空间
+	CheckPGWALKeepSize  = "pg_wal_keep_size" // wal_keep_size 配置
+	CheckPaths          = "paths"            // 目录可读
+	CheckRepo           = "repo"             // 目标存储位置可达、已挂载
 )
 
 // CheckItem 一个检查项。前一项失败时后面的项 Skipped 为 true（OK 为 false，不算失败原因）。
+// Warning 为 true 且 OK 为 true 时表示警告态，不把 TestResponse.OK 置为 false。
 type CheckItem struct {
 	Key     string `json:"key"`
 	Label   string `json:"label"`
 	OK      bool   `json:"ok"`
+	Warning bool   `json:"warning"`
 	Skipped bool   `json:"skipped"`
-	Reason  string `json:"reason"` // 失败原因；成功为空
-	// Fix 有修复办法时给出可复制的命令，例如缺少权限时的 GRANT 语句
+	Reason  string `json:"reason"` // 失败原因或警告提示；正常通过为空
+	// Fix 有修复办法或建议设置时给出可复制的命令，例如缺少权限时的 GRANT 语句
 	Fix string `json:"fix"`
 }
 
-// TestResponse 按顺序的检查结果；OK 表示全部检查项都通过
+// TestResponse 按顺序的检查结果；OK 表示全部检查项都通过（含警告态）
 type TestResponse struct {
 	OK     bool         `json:"ok"`
 	Checks []*CheckItem `json:"checks"`
@@ -422,40 +447,40 @@ type TestResponse struct {
 
 // Input 取出提交的任务配置
 func (r *CreateRequest) Input() *JobInput {
-	return &JobInput{Name: r.Name, SourceType: r.SourceType, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
+	return &JobInput{Name: r.Name, SourceType: r.SourceType, BackupMode: r.BackupMode, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
 }
 
 // Input 取出提交的任务配置
 func (r *UpdateRequest) Input() *JobInput {
-	return &JobInput{Name: r.Name, SourceType: r.SourceType, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
+	return &JobInput{Name: r.Name, SourceType: r.SourceType, BackupMode: r.BackupMode, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
 }
 
 // Input 取出提交的任务配置
 func (r *DatabasesRequest) Input() *JobInput {
-	return &JobInput{Name: r.Name, SourceType: r.SourceType, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
+	return &JobInput{Name: r.Name, SourceType: r.SourceType, BackupMode: r.BackupMode, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
 }
 
 // Input 取出提交的任务配置
 func (r *TestRequest) Input() *JobInput {
-	return &JobInput{Name: r.Name, SourceType: r.SourceType, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
+	return &JobInput{Name: r.Name, SourceType: r.SourceType, BackupMode: r.BackupMode, ServerID: r.ServerID, ConnMode: r.ConnMode, DBHost: r.DBHost, DBPort: r.DBPort, DBUser: r.DBUser, DBPassword: r.DBPassword, Databases: r.Databases, AllDatabases: r.AllDatabases, AuthDB: r.AuthDB, Paths: r.Paths, Excludes: r.Excludes, RepoID: r.RepoID, Schedule: r.Schedule, Retention: r.Retention, Advanced: r.Advanced, Paused: r.Paused}
 }
 
 // NewCreateRequest 用一份任务配置构造新建请求
 func NewCreateRequest(in *JobInput) *CreateRequest {
-	return &CreateRequest{Name: in.Name, SourceType: in.SourceType, ServerID: in.ServerID, ConnMode: in.ConnMode, DBHost: in.DBHost, DBPort: in.DBPort, DBUser: in.DBUser, DBPassword: in.DBPassword, Databases: in.Databases, AllDatabases: in.AllDatabases, AuthDB: in.AuthDB, Paths: in.Paths, Excludes: in.Excludes, RepoID: in.RepoID, Schedule: in.Schedule, Retention: in.Retention, Advanced: in.Advanced, Paused: in.Paused}
+	return &CreateRequest{Name: in.Name, SourceType: in.SourceType, BackupMode: in.BackupMode, ServerID: in.ServerID, ConnMode: in.ConnMode, DBHost: in.DBHost, DBPort: in.DBPort, DBUser: in.DBUser, DBPassword: in.DBPassword, Databases: in.Databases, AllDatabases: in.AllDatabases, AuthDB: in.AuthDB, Paths: in.Paths, Excludes: in.Excludes, RepoID: in.RepoID, Schedule: in.Schedule, Retention: in.Retention, Advanced: in.Advanced, Paused: in.Paused}
 }
 
 // NewUpdateRequest 用一份任务配置构造修改请求
 func NewUpdateRequest(id int64, in *JobInput) *UpdateRequest {
-	return &UpdateRequest{ID: id, Name: in.Name, SourceType: in.SourceType, ServerID: in.ServerID, ConnMode: in.ConnMode, DBHost: in.DBHost, DBPort: in.DBPort, DBUser: in.DBUser, DBPassword: in.DBPassword, Databases: in.Databases, AllDatabases: in.AllDatabases, AuthDB: in.AuthDB, Paths: in.Paths, Excludes: in.Excludes, RepoID: in.RepoID, Schedule: in.Schedule, Retention: in.Retention, Advanced: in.Advanced, Paused: in.Paused}
+	return &UpdateRequest{ID: id, Name: in.Name, SourceType: in.SourceType, BackupMode: in.BackupMode, ServerID: in.ServerID, ConnMode: in.ConnMode, DBHost: in.DBHost, DBPort: in.DBPort, DBUser: in.DBUser, DBPassword: in.DBPassword, Databases: in.Databases, AllDatabases: in.AllDatabases, AuthDB: in.AuthDB, Paths: in.Paths, Excludes: in.Excludes, RepoID: in.RepoID, Schedule: in.Schedule, Retention: in.Retention, Advanced: in.Advanced, Paused: in.Paused}
 }
 
 // NewTestRequest 用一份任务配置构造测试请求；id 为 0 表示还没保存的任务
 func NewTestRequest(id int64, in *JobInput) *TestRequest {
-	return &TestRequest{ID: id, Name: in.Name, SourceType: in.SourceType, ServerID: in.ServerID, ConnMode: in.ConnMode, DBHost: in.DBHost, DBPort: in.DBPort, DBUser: in.DBUser, DBPassword: in.DBPassword, Databases: in.Databases, AllDatabases: in.AllDatabases, AuthDB: in.AuthDB, Paths: in.Paths, Excludes: in.Excludes, RepoID: in.RepoID, Schedule: in.Schedule, Retention: in.Retention, Advanced: in.Advanced, Paused: in.Paused}
+	return &TestRequest{ID: id, Name: in.Name, SourceType: in.SourceType, BackupMode: in.BackupMode, ServerID: in.ServerID, ConnMode: in.ConnMode, DBHost: in.DBHost, DBPort: in.DBPort, DBUser: in.DBUser, DBPassword: in.DBPassword, Databases: in.Databases, AllDatabases: in.AllDatabases, AuthDB: in.AuthDB, Paths: in.Paths, Excludes: in.Excludes, RepoID: in.RepoID, Schedule: in.Schedule, Retention: in.Retention, Advanced: in.Advanced, Paused: in.Paused}
 }
 
 // NewDatabasesRequest 用一份任务配置构造读取库列表的请求；id 为 0 表示还没保存的任务
 func NewDatabasesRequest(id int64, in *JobInput) *DatabasesRequest {
-	return &DatabasesRequest{ID: id, Name: in.Name, SourceType: in.SourceType, ServerID: in.ServerID, ConnMode: in.ConnMode, DBHost: in.DBHost, DBPort: in.DBPort, DBUser: in.DBUser, DBPassword: in.DBPassword, Databases: in.Databases, AllDatabases: in.AllDatabases, AuthDB: in.AuthDB, Paths: in.Paths, Excludes: in.Excludes, RepoID: in.RepoID, Schedule: in.Schedule, Retention: in.Retention, Advanced: in.Advanced, Paused: in.Paused}
+	return &DatabasesRequest{ID: id, Name: in.Name, SourceType: in.SourceType, BackupMode: in.BackupMode, ServerID: in.ServerID, ConnMode: in.ConnMode, DBHost: in.DBHost, DBPort: in.DBPort, DBUser: in.DBUser, DBPassword: in.DBPassword, Databases: in.Databases, AllDatabases: in.AllDatabases, AuthDB: in.AuthDB, Paths: in.Paths, Excludes: in.Excludes, RepoID: in.RepoID, Schedule: in.Schedule, Retention: in.Retention, Advanced: in.Advanced, Paused: in.Paused}
 }
