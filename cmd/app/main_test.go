@@ -95,7 +95,8 @@ func TestRunWithSecretKey(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			_ = err
 		case <-time.After(15 * time.Second):
 			t.Error("服务未在超时内退出")
 		}

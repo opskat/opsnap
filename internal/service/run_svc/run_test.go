@@ -672,17 +672,17 @@ func TestFilesRun(t *testing.T) {
 }
 
 func TestClearMirrorSetting(t *testing.T) {
-	for _, clear := range []bool{true, false} {
-		t.Run(fmt.Sprintf("备份后清空=%v", clear), func(t *testing.T) {
+	for _, shouldClear := range []bool{true, false} {
+		t.Run(fmt.Sprintf("备份后清空=%v", shouldClear), func(t *testing.T) {
 			f := setupRunTest(t)
-			f.setting(t, func(s *setting_entity.Setting) { s.ClearMirrorAfterBackup = clear })
+			f.setting(t, func(s *setting_entity.Setting) { s.ClearMirrorAfterBackup = shouldClear })
 			_, srvID := f.sshServer(t)
 			j := f.filesJob(t, srvID)
 			f.exec.On(executor.Match("restic", "backup"), executor.Step{Output: summary("abcdef01", 1, 1)})
 			r := f.run(t, j.ID, run_entity.TriggerManual)
 			require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
 			_, err := os.Stat(filepath.Join(f.dataDir, "mirror", fmt.Sprint(j.ID)))
-			assert.Equal(t, clear, os.IsNotExist(err), "err=%v", err)
+			assert.Equal(t, shouldClear, os.IsNotExist(err), "err=%v", err)
 		})
 	}
 
