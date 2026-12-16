@@ -3,15 +3,12 @@ package run_svc
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 )
 
 // resticResult 一次 restic backup 的结果，从 --json 输出的 summary 中读取
@@ -161,17 +158,34 @@ func parseSnapshotIDs(out []byte) []string {
 	return ids
 }
 
-// taggedSnapshot restic snapshots --json 里的一项：快照 ID 与它所属的运行（标签 run:<id>，没有时为 0）
-type taggedSnapshot struct {
-	id    string
-	runID int64
+// repoSnapshot restic snapshots --json 解析后的完整快照信息，供物理链选择与保留演算共用
+type repoSnapshot struct {
+	id          string
+	snapTime    time.Time
+	backupStart time.Time
+	paths       []string
+	tags        []string
+	runID       int64
 }
 
-// parseTaggedSnapshots 解析 restic snapshots --json，带出每个快照的运行标签
-func parseTaggedSnapshots(out []byte) ([]taggedSnapshot, error) {
+// startTime 返回备份开始时间：优先取 summary.backup_start，缺失时退回 snapshot.time
+func (s repoSnapshot) startTime() time.Time {
+	if !s.backupStart.IsZero() {
+		return s.backupStart
+	}
+	return s.snapTime
+}
+
+// parseRepoSnapshots 解析 restic snapshots --json，提取时间、路径、标签、运行 ID 与 summary.backup_start
+func parseRepoSnapshots(out []byte) ([]repoSnapshot, error) {
 	var list []struct {
-		ID   string   `json:"id"`
-		Tags []string `json:"tags"`
+		ID      string   `json:"id"`
+		Time    string   `json:"time"`
+		Paths   []string `json:"paths"`
+		Tags    []string `json:"tags"`
+		Summary *struct {
+			BackupStart string `json:"backup_start"`
+		} `json:"summary"`
 	}
 	out = bytes.TrimSpace(out)
 	if len(out) == 0 {
@@ -180,12 +194,28 @@ func parseTaggedSnapshots(out []byte) ([]taggedSnapshot, error) {
 	if err := json.Unmarshal(out, &list); err != nil {
 		return nil, fmt.Errorf("无法解析快照列表：%w", err)
 	}
-	ret := make([]taggedSnapshot, 0, len(list))
+	ret := make([]repoSnapshot, 0, len(list))
 	for _, s := range list {
 		if s.ID == "" {
 			continue
 		}
-		snap := taggedSnapshot{id: s.ID}
+		snap := repoSnapshot{
+			id:    s.ID,
+			paths: s.Paths,
+			tags:  s.Tags,
+		}
+		if s.Time != "" {
+			t, err := time.Parse(time.RFC3339Nano, s.Time)
+			if err != nil {
+				return nil, fmt.Errorf("无法解析快照 %s 的时间 %q：%w", s.ID, s.Time, err)
+			}
+			snap.snapTime = t
+		}
+		if s.Summary != nil && s.Summary.BackupStart != "" {
+			if bt, err := time.Parse(time.RFC3339Nano, s.Summary.BackupStart); err == nil {
+				snap.backupStart = bt
+			}
+		}
 		for _, t := range s.Tags {
 			if v, ok := strings.CutPrefix(t, "run:"); ok {
 				if n, err := strconv.ParseInt(v, 10, 64); err == nil {
@@ -211,35 +241,6 @@ func countRemoved(out []byte) int {
 		n += len(g.Remove)
 	}
 	return n
-}
-
-var snapshotIDPattern = regexp.MustCompile(`^[0-9a-f]{8,64}$`)
-
-// forgetIDs 生成 `restic forget -- <快照 ID>…`，删除指定的快照（失败运行的回滚）。
-// cmdbuild 只提供按保留规则的 forget，这里沿用它为同一仓库生成的地址、环境变量与全局参数，只换子命令和操作数。
-// retryLock 大于零时带上 --retry-lock：拿不到独占锁先等这么久再放弃。
-func forgetIDs(r cmdbuild.Repo, ids []string, retryLock time.Duration) (cmdbuild.Cmd, error) {
-	if len(ids) == 0 {
-		return cmdbuild.Cmd{}, errors.New("没有要删除的快照")
-	}
-	for _, id := range ids {
-		if !snapshotIDPattern.MatchString(id) {
-			return cmdbuild.Cmd{}, fmt.Errorf("快照 ID 不合法：%q", id)
-		}
-	}
-	c, err := cmdbuild.ResticSnapshots(r, nil)
-	if err != nil {
-		return cmdbuild.Cmd{}, err
-	}
-	if len(c.Args) == 0 || c.Args[0] != "snapshots" {
-		return cmdbuild.Cmd{}, errors.New("restic 命令格式不符合预期")
-	}
-	c.Args[0] = "forget"
-	if retryLock > 0 {
-		c.Args = append(c.Args, "--retry-lock", retryLock.String())
-	}
-	c.Args = append(append(c.Args, "--"), ids...)
-	return c, nil
 }
 
 // uniqueIDs 去重并排序
