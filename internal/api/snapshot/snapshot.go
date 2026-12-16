@@ -6,12 +6,13 @@ package snapshot
 
 import "github.com/cago-frame/cago/server/mux"
 
-// 保留原因，对应 restic forget 的保留规则；面板分别显示为 最近、每天、每周、每月
+// 保留原因，对应保留规则演算结果；面板分别显示为 最近、每天、每周、每月、被后续增量依赖
 const (
-	ReasonLast    = "last"
-	ReasonDaily   = "daily"
-	ReasonWeekly  = "weekly"
-	ReasonMonthly = "monthly"
+	ReasonLast       = "last"
+	ReasonDaily      = "daily"
+	ReasonWeekly     = "weekly"
+	ReasonMonthly    = "monthly"
+	ReasonDependency = "dependency"
 )
 
 // ListRequest 一个任务的全部快照，按时间倒序
@@ -20,27 +21,73 @@ type ListRequest struct {
 	ID       int64 `uri:"id" binding:"required"`
 }
 
+// PhysicalChainNode 物理恢复链上的单个节点，按全量到目标增量顺序排列。
+type PhysicalChainNode struct {
+	ID          string `json:"id"`
+	ShortID     string `json:"short_id"`
+	Kind        string `json:"kind"`
+	Seq         int    `json:"seq"`
+	Time        int64  `json:"time"`
+	RestoreTime int64  `json:"restore_time"`
+	// ArchiveSize 可下载归档大小（字节）；-1 表示未知
+	ArchiveSize int64  `json:"archive_size"`
+	Path        string `json:"path"`
+	// Filename 服务端生成的唯一 .tar 下载文件名，与恢复步骤中文件名一致
+	Filename string `json:"filename"`
+}
+
+// PhysicalInfo PostgreSQL 物理备份快照的链信息、恢复点、可恢复状态与恢复步骤。
+type PhysicalInfo struct {
+	// Kind 备份类型：full | inc；元数据损坏无法判定时为空
+	Kind     string `json:"kind"`
+	ChainID  string `json:"chain_id"`
+	Seq      int    `json:"seq"`
+	ParentID string `json:"parent_id"`
+	SystemID string `json:"system_id"`
+	PGMajor  int    `json:"pg_major"`
+	// RestoreTime 该备份对应的恢复时间点（Unix 秒），优先取 restic summary.backup_end，缺失时回退运行完成时间或快照时间
+	RestoreTime int64 `json:"restore_time"`
+	// ArchiveSize 本节点可下载归档大小（字节）；-1 表示未知
+	ArchiveSize int64 `json:"archive_size"`
+	// Path 本节点在快照内的归档路径（用于单节点下载/抢救）
+	Path string `json:"path"`
+	// Filename 本节点的服务端下载文件名（元数据损坏时回退为 <任务名>-physical-<短ID>.tar）
+	Filename string `json:"filename"`
+	// Recoverable 祖先链是否完整可恢复
+	Recoverable bool `json:"recoverable"`
+	// BrokenReason 不可恢复时缺失或异常的环节说明；可恢复时为空
+	BrokenReason string `json:"broken_reason"`
+	// Chain 恢复该时间点所需的有序快照节点（从全量到当前快照为止）；断链时仅包含现存片段
+	Chain []*PhysicalChainNode `json:"chain"`
+	// RestoreCommand 可复制的物理恢复步骤与命令；不可恢复时为空
+	RestoreCommand string `json:"restore_command"`
+}
+
 // Item 一个快照。时间是 Unix 秒。
 type Item struct {
 	// ID 完整快照 ID；ShortID 是前 8 位，面板显示用
 	ID      string `json:"id"`
 	ShortID string `json:"short_id"`
 	Time    int64  `json:"time"`
-	// Paths 快照里记录的路径：文件任务是镜像目录，数据库任务是导出文件
+	// Paths 快照里记录的路径：文件任务是镜像目录，数据库任务是导出文件或物理归档
 	Paths []string `json:"paths"`
 	// RunID 产生它的运行，0 表示未知
 	RunID int64 `json:"run_id"`
 	// BytesAdded 本次新增的数据量；-1 表示未知。
 	// 优先取 restic 记录的本快照新增量，没有时取运行记录里的新增量（仅当这次运行只产生一个快照）。
 	BytesAdded int64 `json:"bytes_added"`
-	// Reasons 被保留的原因，由任务的保留规则演算得出：last | daily | weekly | monthly；演算失败时为空
+	// Reasons 被保留的原因，由任务的保留规则演算得出：last | daily | weekly | monthly | dependency；演算失败时为空
 	Reasons []string `json:"reasons"`
+	// Physical PostgreSQL 物理备份快照的详情；非物理快照为空
+	Physical *PhysicalInfo `json:"physical,omitempty"`
 }
 
 type ListResponse struct {
-	JobName    string  `json:"job_name"`
-	SourceType string  `json:"source_type"`
-	Snapshots  []*Item `json:"snapshots"`
+	JobName          string  `json:"job_name"`
+	SourceType       string  `json:"source_type"`
+	BackupMode       string  `json:"backup_mode"`
+	FullIntervalDays int     `json:"full_interval_days"`
+	Snapshots        []*Item `json:"snapshots"`
 }
 
 // FilesRequest 快照里某个目录的直接子项（懒加载一层），path 默认 /

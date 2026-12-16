@@ -845,6 +845,22 @@ func TestRecoveryBundleHasNoSecrets(t *testing.T) {
 			for _, s := range []string{opsnap, testRecoveryKey, "SECRET-", "OBSCURED"} {
 				assert.NotContains(t, b.Content, s, "恢复包不能包含任何密钥或密码")
 			}
+			// 独立恢复指南：包含 PostgreSQL 物理增量链恢复说明
+			for _, want := range []string{
+				"mode:pg-physical",
+				"pg-chain",
+				"pg-seq",
+				"pg-parent",
+				"pg-major",
+				"/postgres/physical.tar",
+				"pg_combinebackup",
+				"chmod 0700",
+				"standby.signal",
+				"recovery.signal",
+				"archive_mode=off",
+			} {
+				assert.Contains(t, b.Content, want, "恢复包应补充物理链独立恢复说明")
+			}
 		})
 	}
 }

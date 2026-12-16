@@ -17,6 +17,7 @@ import (
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/code"
+	"github.com/opskat/opsnap/internal/pkg/pgphysical"
 )
 
 // lsNode restic ls --json 的一个节点（第一行的快照描述没有 path 与 type，会被跳过）
@@ -140,6 +141,9 @@ func (s *snapshotSvc) exports(ctx context.Context, req *snapshot.ExportsRequest)
 	sn, err := s.resolve(ctx, a, req.SID)
 	if err != nil {
 		return nil, err
+	}
+	if _, isPhys, _ := pgphysical.ParseTags(sn.Tags); isPhys {
+		return nil, i18n.NewError(ctx, code.SnapshotPhysicalNoExports)
 	}
 	nodes, err := s.ls(ctx, a, sn.ID, "")
 	if err != nil {

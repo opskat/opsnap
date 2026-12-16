@@ -34,6 +34,7 @@ import (
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/code"
 	"github.com/opskat/opsnap/internal/pkg/executor"
+	"github.com/opskat/opsnap/internal/pkg/pgphysical"
 	"github.com/opskat/opsnap/internal/pkg/repolock"
 	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
@@ -184,10 +185,6 @@ func TestListSnapshots(t *testing.T) {
 		SnapshotIDs: []string{snapB[:8]}, Steps: []run_entity.Step{}, Log: []run_entity.LogLine{},
 	}))
 	e.fake.On(resticSub("snapshots"), executor.Step{Output: snapshotsJSON(e.fileJob)})
-	e.fake.On(resticSub("forget"), executor.Step{Output: fmt.Sprintf(`[{"tags":["job:%d"],"host":"opsnap","paths":["/data/mirror/%d"],`+
-		`"keep":[{"id":%q},{"id":%q}],"remove":null,"reasons":[`+
-		`{"snapshot":{"id":%q},"matches":["last snapshot","daily snapshot","weekly snapshot"],"counters":{"daily":6}},`+
-		`{"snapshot":{"id":%q},"matches":["daily snapshot"],"counters":{"daily":5}}]}]`, e.fileJob, e.fileJob, snapA, snapB, snapA, snapB)})
 
 	resp := &snapapi.ListResponse{}
 	require.NoError(t, e.mux.Do(e.ctx, &snapapi.ListRequest{ID: e.fileJob}, resp))
@@ -198,25 +195,21 @@ func TestListSnapshots(t *testing.T) {
 	assert.Greater(t, a.Time, b.Time, "按时间倒序")
 	assert.Equal(t, int64(1000), a.BytesAdded, "restic 记录了本快照新增量时取它")
 	assert.Equal(t, int64(11), a.RunID)
-	assert.Equal(t, []string{"last", "daily", "weekly"}, a.Reasons)
+	assert.Equal(t, []string{"daily", "weekly", "monthly"}, a.Reasons)
 	assert.Equal(t, int64(5000), b.BytesAdded, "没有 summary 时取运行记录的新增量")
 	assert.Equal(t, []string{"daily"}, b.Reasons)
 	assert.Equal(t, "files", resp.SourceType)
 
-	var forget cmdbuild.Cmd
 	var snaps cmdbuild.Cmd
 	for _, c := range e.fake.Calls() {
 		if len(c.Args) > 0 && c.Args[0] == "forget" {
-			forget = c
+			t.Fatalf("保留原因由本地 retention.Evaluate 演算，不应调用 restic forget：%v", c.Args)
 		}
 		if len(c.Args) > 0 && c.Args[0] == "snapshots" {
 			snaps = c
 		}
 	}
 	assert.Contains(t, snaps.Args, fmt.Sprintf("job:%d", e.fileJob), "只列本任务的快照")
-	assert.Contains(t, forget.Args, "--dry-run", "只演算，不能真的删除")
-	assert.NotContains(t, forget.Args, "--prune")
-	assert.Contains(t, forget.Args, "--keep-daily", "演算用任务自己的保留规则")
 
 	t.Run("多个快照的运行无法拆分新增量", func(t *testing.T) {
 		e2 := setup(t)
@@ -224,8 +217,12 @@ func TestListSnapshots(t *testing.T) {
 			ID: 10, JobID: e2.fileJob, JobName: "x", Trigger: "schedule", Status: "success", BytesAdded: 5000,
 			SnapshotIDs: []string{snapB[:8], "cccccccc"}, Steps: []run_entity.Step{}, Log: []run_entity.LogLine{},
 		}))
+		// 故意设置非法保留预设，模拟演算失败时只丢掉保留原因，不影响列表返回
+		j, err := job_repo.Job().Find(e2.ctx, e2.fileJob)
+		require.NoError(t, err)
+		j.RetentionPreset = "invalid"
+		require.NoError(t, job_repo.Job().Update(e2.ctx, j))
 		e2.fake.On(resticSub("snapshots"), executor.Step{Output: snapshotsJSON(e2.fileJob)})
-		e2.fake.On(resticSub("forget"), executor.Step{ExitCode: 1, Stderr: "boom"})
 		r := &snapapi.ListResponse{}
 		require.NoError(t, e2.mux.Do(e2.ctx, &snapapi.ListRequest{ID: e2.fileJob}, r))
 		assert.Equal(t, int64(-1), r.Snapshots[1].BytesAdded)
@@ -610,6 +607,360 @@ func TestCheckDownload(t *testing.T) {
 		e.fake.On(resticSub("snapshots"), executor.Step{Output: oneSnapshot(e.fileJob)})
 		e.fake.On(resticSub("ls"), executor.Step{Output: lsHeader})
 		r := e.fetch(t, "download/check", e.fileJob, snapA, false, "/gone")
+		assert.Equal(t, code.SnapshotPathNotFound, jsonCode(t, r))
+	})
+}
+
+const (
+	physFullID   = "11111111aaaa2222333344445555666677778888999900001111222233334444"
+	physInc2ID   = "22222222bbbb2222333344445555666677778888999900001111222233334444"
+	physInc3ID   = "33333333cccc2222333344445555666677778888999900001111222233334444"
+	physBrokenID = "44444444dddd2222333344445555666677778888999900001111222233334444"
+	physDamaged  = "55555555eeee2222333344445555666677778888999900001111222233334444"
+	physLogical  = "66666666ffff2222333344445555666677778888999900001111222233334444"
+)
+
+func (e *env) createPhysicalPGJob(t *testing.T, name, mode, retentionPreset string, fullIntervalDays int) int64 {
+	t.Helper()
+	j := &job_entity.Job{
+		Name: name, SourceType: job_entity.SourcePostgres, BackupMode: mode, FullIntervalDays: fullIntervalDays,
+		ConnMode: job_entity.ConnDirect, DBHost: "10.0.0.1", DBPort: 5432,
+		RepoID: e.repoID, ScheduleKind: "daily", ScheduleTime: "03:00", RetentionPreset: retentionPreset,
+		TimeoutSec: 3600, Compression: "auto", Databases: []string{}, Paths: []string{}, Excludes: []string{}, ExtraArgs: []string{},
+	}
+	require.NoError(t, job_repo.Job().Create(e.ctx, j))
+	return j.ID
+}
+
+func makeSnapObj(id string, snapTime time.Time, paths, tags []string, summary map[string]any) map[string]any {
+	obj := map[string]any{
+		"id":       id,
+		"short_id": id[:8],
+		"time":     snapTime.UTC().Format(time.RFC3339Nano),
+		"paths":    paths,
+		"hostname": "opsnap",
+		"tags":     tags,
+	}
+	if summary != nil {
+		obj["summary"] = summary
+	}
+	return obj
+}
+
+func mustMarshalSnaps(t *testing.T, objs ...map[string]any) string {
+	t.Helper()
+	b, err := json.Marshal(objs)
+	require.NoError(t, err)
+	return string(b)
+}
+
+func TestPhysicalSnapshotsListAndChain(t *testing.T) {
+	e := setup(t)
+	jobID := e.createPhysicalPGJob(t, "pg-main", job_entity.BackupModePhysical, "7d", 0)
+
+	tLogical := time.Date(2026, 10, 1, 3, 0, 0, 0, time.UTC)
+	tFull := time.Date(2026, 10, 2, 3, 0, 0, 0, time.UTC)
+	tInc2 := time.Date(2026, 10, 3, 3, 0, 0, 0, time.UTC)
+	tInc3 := time.Date(2026, 10, 14, 3, 0, 0, 0, time.UTC)
+	tInc3End := tInc3.Add(4 * time.Minute)
+	tInc2RunEnd := tInc2.Add(3 * time.Minute)
+
+	// 运行 20（inc2）：无 summary.backup_end 和 total_bytes_processed，用于测试回退运行记录
+	require.NoError(t, run_repo.Run().Create(e.ctx, &run_entity.Run{
+		ID: 20, JobID: jobID, JobName: "pg-main", Trigger: "schedule", Status: run_entity.StatusSuccess,
+		StartedAt: tInc2.Unix(), FinishedAt: tInc2RunEnd.Unix(), BytesProcessed: 204800, BytesAdded: 51200,
+		SnapshotIDs: []string{physInc2ID[:8]}, Steps: []run_entity.Step{}, Log: []run_entity.LogLine{},
+	}))
+
+	fullTags := append([]string{fmt.Sprintf("job:%d", jobID), "run:19"}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindFull, ChainID: "chain-1", Seq: 1, SystemID: "73999111222333", PGMajor: 18,
+	})...)
+	inc2Tags := append([]string{fmt.Sprintf("job:%d", jobID), "run:20"}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindInc, ChainID: "chain-1", Seq: 2, ParentID: physFullID, SystemID: "73999111222333", PGMajor: 18,
+	})...)
+	inc3Tags := append([]string{fmt.Sprintf("job:%d", jobID), "run:21"}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindInc, ChainID: "chain-1", Seq: 3, ParentID: physInc2ID, SystemID: "73999111222333", PGMajor: 18,
+	})...)
+
+	snapsJSON := mustMarshalSnaps(t,
+		// 旧逻辑快照（同一任务切换前产生，无物理标签）
+		makeSnapObj(physLogical, tLogical, []string{"/postgres/app.dump"}, []string{fmt.Sprintf("job:%d", jobID), "run:18"}, map[string]any{
+			"data_added": 1000, "total_bytes_processed": 5000,
+		}),
+		// 物理全量（超出 7d，无 summary.backup_end 也无运行记录 -> 恢复点回退 snapshot.time；无 archive_size -> -1）
+		makeSnapObj(physFullID, tFull, []string{"/" + pgphysical.SnapshotPath}, fullTags, nil),
+		// 物理增量 2（超出 7d，无 summary -> 恢复点回退 run.FinishedAt，归档大小回退 run.BytesProcessed）
+		makeSnapObj(physInc2ID, tInc2, []string{"/" + pgphysical.SnapshotPath}, inc2Tags, nil),
+		// 物理增量 3（在 7d 内 -> last；带 summary.backup_end 和 total_bytes_processed）
+		makeSnapObj(physInc3ID, tInc3, []string{"/" + pgphysical.SnapshotPath}, inc3Tags, map[string]any{
+			"data_added":            4096,
+			"total_bytes_processed": 102400,
+			"backup_end":            tInc3End.Format(time.RFC3339Nano),
+		}),
+	)
+	e.fake.On(resticSub("snapshots"), executor.Step{Output: snapsJSON})
+
+	resp := &snapapi.ListResponse{}
+	require.NoError(t, e.mux.Do(e.ctx, &snapapi.ListRequest{ID: jobID}, resp))
+
+	assert.Equal(t, job_entity.BackupModePhysical, resp.BackupMode)
+	assert.Equal(t, 0, resp.FullIntervalDays)
+	require.Len(t, resp.Snapshots, 4)
+
+	byID := map[string]*snapapi.Item{}
+	for _, it := range resp.Snapshots {
+		byID[it.ID] = it
+	}
+
+	// 旧逻辑快照不受任务当前物理模式影响
+	logItem := byID[physLogical]
+	require.NotNil(t, logItem)
+	assert.Nil(t, logItem.Physical, "按单快照标签判断，逻辑快照不返回 physical 详情")
+	assert.Empty(t, logItem.Reasons, "旧逻辑快照超出 7d 且无依赖，不在保留集合")
+
+	// 物理增量 3：完整 3 节点链，恢复点取 backup_end，归档大小取 total_bytes_processed
+	inc3 := byID[physInc3ID]
+	require.NotNil(t, inc3)
+	assert.Equal(t, []string{snapapi.ReasonLast}, inc3.Reasons)
+	require.NotNil(t, inc3.Physical)
+	assert.Equal(t, pgphysical.KindInc, inc3.Physical.Kind)
+	assert.Equal(t, "chain-1", inc3.Physical.ChainID)
+	assert.Equal(t, 3, inc3.Physical.Seq)
+	assert.Equal(t, physInc2ID, inc3.Physical.ParentID)
+	assert.Equal(t, "73999111222333", inc3.Physical.SystemID)
+	assert.Equal(t, 18, inc3.Physical.PGMajor)
+	assert.Equal(t, tInc3End.Unix(), inc3.Physical.RestoreTime)
+	assert.Equal(t, int64(102400), inc3.Physical.ArchiveSize)
+	assert.True(t, inc3.Physical.Recoverable)
+	assert.Empty(t, inc3.Physical.BrokenReason)
+	require.Len(t, inc3.Physical.Chain, 3)
+	assert.Equal(t, []string{physFullID, physInc2ID, physInc3ID}, []string{
+		inc3.Physical.Chain[0].ID, inc3.Physical.Chain[1].ID, inc3.Physical.Chain[2].ID,
+	})
+	assert.Equal(t, "pg-main-full-1-11111111.tar", inc3.Physical.Chain[0].Filename)
+	assert.Equal(t, "pg-main-inc-2-22222222.tar", inc3.Physical.Chain[1].Filename)
+	assert.Equal(t, "pg-main-inc-3-33333333.tar", inc3.Physical.Chain[2].Filename)
+	assert.Contains(t, inc3.Physical.RestoreCommand, "pg_combinebackup")
+	assert.Contains(t, inc3.Physical.RestoreCommand, "pg-main-full-1-11111111.tar")
+	assert.Contains(t, inc3.Physical.RestoreCommand, "pg-main-inc-2-22222222.tar")
+	assert.Contains(t, inc3.Physical.RestoreCommand, "pg-main-inc-3-33333333.tar")
+
+	// 物理增量 2：仅包含到它为止的 [full, inc2]（不含 inc3），因被 inc3 依赖保留，恢复点与归档大小回退运行记录
+	inc2 := byID[physInc2ID]
+	require.NotNil(t, inc2)
+	assert.Equal(t, []string{snapapi.ReasonDependency}, inc2.Reasons)
+	require.NotNil(t, inc2.Physical)
+	assert.Equal(t, tInc2RunEnd.Unix(), inc2.Physical.RestoreTime)
+	assert.Equal(t, int64(204800), inc2.Physical.ArchiveSize)
+	require.Len(t, inc2.Physical.Chain, 2)
+	assert.Equal(t, []string{physFullID, physInc2ID}, []string{inc2.Physical.Chain[0].ID, inc2.Physical.Chain[1].ID})
+	assert.Contains(t, inc2.Physical.RestoreCommand, "pg_combinebackup")
+	assert.NotContains(t, inc2.Physical.RestoreCommand, "pg-main-inc-3-33333333.tar", "不应包含当前快照之后的增量")
+
+	// 物理全量 1：仅自身 1 节点，不需要 pg_combinebackup，因被依赖保留，恢复点回退 snapshot.time
+	full := byID[physFullID]
+	require.NotNil(t, full)
+	assert.Equal(t, []string{snapapi.ReasonDependency}, full.Reasons)
+	require.NotNil(t, full.Physical)
+	assert.Equal(t, tFull.Unix(), full.Physical.RestoreTime)
+	assert.Equal(t, int64(-1), full.Physical.ArchiveSize)
+	require.Len(t, full.Physical.Chain, 1)
+	assert.NotContains(t, full.Physical.RestoreCommand, "pg_combinebackup")
+	assert.Contains(t, full.Physical.RestoreCommand, "pg-main-full-1-11111111.tar")
+}
+
+func TestPhysicalBrokenChainAndDamagedMetadata(t *testing.T) {
+	e := setup(t)
+	jobID := e.createPhysicalPGJob(t, "pg-broken", job_entity.BackupModePhysical, "7d", 7)
+
+	t1 := time.Date(2026, 10, 13, 3, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 10, 14, 3, 0, 0, 0, time.UTC)
+
+	// 断链增量：父快照 physFullID 不存在
+	brokenTags := append([]string{fmt.Sprintf("job:%d", jobID)}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindInc, ChainID: "chain-x", Seq: 2, ParentID: physFullID, SystemID: "73999111222333", PGMajor: 18,
+	})...)
+	// 元数据损坏：只有 mode:pg-physical，缺少 kind/seq 等
+	damagedTags := []string{fmt.Sprintf("job:%d", jobID), pgphysical.TagMode}
+
+	snapsJSON := mustMarshalSnaps(t,
+		makeSnapObj(physBrokenID, t1, []string{"/" + pgphysical.SnapshotPath}, brokenTags, map[string]any{"data_added": 10, "total_bytes_processed": 100}),
+		makeSnapObj(physDamaged, t2, []string{"/" + pgphysical.SnapshotPath}, damagedTags, map[string]any{"data_added": 20, "total_bytes_processed": 200}),
+	)
+	e.fake.On(resticSub("snapshots"), executor.Step{Output: snapsJSON})
+
+	resp := &snapapi.ListResponse{}
+	require.NoError(t, e.mux.Do(e.ctx, &snapapi.ListRequest{ID: jobID}, resp))
+	require.Len(t, resp.Snapshots, 2)
+
+	byID := map[string]*snapapi.Item{}
+	for _, it := range resp.Snapshots {
+		byID[it.ID] = it
+	}
+
+	broken := byID[physBrokenID]
+	require.NotNil(t, broken.Physical)
+	assert.False(t, broken.Physical.Recoverable)
+	assert.Contains(t, broken.Physical.BrokenReason, physFullID, "应指出缺失的父快照")
+	assert.Empty(t, broken.Physical.RestoreCommand, "断链时不得给出完整恢复命令")
+	require.Len(t, broken.Physical.Chain, 1, "仍存在的节点保留在列表供单节点抢救下载")
+	assert.Equal(t, "pg-broken-inc-2-44444444.tar", broken.Physical.Filename)
+
+	damaged := byID[physDamaged]
+	require.NotNil(t, damaged.Physical)
+	assert.False(t, damaged.Physical.Recoverable)
+	assert.NotEmpty(t, damaged.Physical.BrokenReason)
+	assert.Empty(t, damaged.Physical.RestoreCommand)
+	assert.Equal(t, "pg-broken-physical-55555555.tar", damaged.Physical.Filename, "元数据损坏时使用兜底文件名")
+
+	// 损坏物理快照仍可按快照浏览文件（用于抢救）
+	e.fake.On(resticOn("ls", "/postgres"), executor.Step{Output: lsHeader + lsNode("file", "/postgres/physical.tar", 200)})
+	filesResp := &snapapi.FilesResponse{}
+	require.NoError(t, e.mux.Do(e.ctx, &snapapi.FilesRequest{ID: jobID, SID: physDamaged, Path: "/postgres"}, filesResp))
+	require.Len(t, filesResp.Entries, 1)
+	assert.Equal(t, "/postgres/physical.tar", filesResp.Entries[0].Path)
+
+	t.Run("父快照指向逻辑快照时标不可恢复且不给恢复命令", func(t *testing.T) {
+		e2 := setup(t)
+		jID := e2.createPhysicalPGJob(t, "pg-bad-parent", job_entity.BackupModePhysical, "7d", 7)
+		incTags := append([]string{fmt.Sprintf("job:%d", jID)}, pgphysical.FormatTags(pgphysical.Meta{
+			Kind: pgphysical.KindInc, ChainID: "c-bad", Seq: 2, ParentID: physLogical, SystemID: "123456", PGMajor: 18,
+		})...)
+		e2.fake.On(resticSub("snapshots"), executor.Step{Output: mustMarshalSnaps(t,
+			makeSnapObj(physLogical, t1, []string{"/postgres/app.dump"}, []string{fmt.Sprintf("job:%d", jID)}, nil),
+			makeSnapObj(physInc2ID, t2, []string{"/" + pgphysical.SnapshotPath}, incTags, nil),
+		)})
+		r := &snapapi.ListResponse{}
+		require.NoError(t, e2.mux.Do(e2.ctx, &snapapi.ListRequest{ID: jID}, r))
+		var inc *snapapi.Item
+		for _, it := range r.Snapshots {
+			if it.ID == physInc2ID {
+				inc = it
+			}
+		}
+		require.NotNil(t, inc)
+		require.NotNil(t, inc.Physical)
+		assert.False(t, inc.Physical.Recoverable)
+		assert.Contains(t, inc.Physical.BrokenReason, "不是物理备份快照")
+		assert.Empty(t, inc.Physical.RestoreCommand)
+	})
+}
+
+func TestPhysicalExportsRejectedAndLogicalUnchanged(t *testing.T) {
+	e := setup(t)
+	// 任务已切回逻辑模式，但仍存在历史物理快照；另一个任务处于物理模式，但仍存在历史逻辑快照
+	logicalJob := e.createPhysicalPGJob(t, "pg-switched-logical", job_entity.BackupModeLogical, "7d", 7)
+	physJob := e.createPhysicalPGJob(t, "pg-now-physical", job_entity.BackupModePhysical, "7d", 7)
+
+	fullTags := append([]string{fmt.Sprintf("job:%d", logicalJob)}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123456", PGMajor: 18,
+	})...)
+	e.fake.On(resticOn("snapshots", fmt.Sprintf("job:%d", logicalJob)), executor.Step{
+		Output: mustMarshalSnaps(t, makeSnapObj(physFullID, time.Now(), []string{"/" + pgphysical.SnapshotPath}, fullTags, nil)),
+	})
+	e.fake.On(resticOn("snapshots", fmt.Sprintf("job:%d", physJob)), executor.Step{
+		Output: mustMarshalSnaps(t, makeSnapObj(physLogical, time.Now(), []string{"/postgres/app.dump"}, []string{fmt.Sprintf("job:%d", physJob)}, nil)),
+	})
+	e.fake.On(resticSub("ls"), executor.Step{Output: lsHeader + lsNode("file", "/postgres/app.dump", 4096)})
+
+	t.Run("逻辑模式下调用历史物理快照的 Exports 被拒绝并返回新错误码", func(t *testing.T) {
+		err := e.mux.Do(e.ctx, &snapapi.ExportsRequest{ID: logicalJob, SID: physFullID}, &snapapi.ExportsResponse{})
+		assert.Equal(t, code.SnapshotPhysicalNoExports, codeOf(t, err))
+	})
+
+	t.Run("物理模式下调用历史逻辑快照的 Exports 保持不变", func(t *testing.T) {
+		resp := &snapapi.ExportsResponse{}
+		require.NoError(t, e.mux.Do(e.ctx, &snapapi.ExportsRequest{ID: physJob, SID: physLogical}, resp))
+		require.Len(t, resp.Files, 1)
+		assert.Equal(t, "app.dump", resp.Files[0].Filename)
+		assert.Contains(t, resp.Files[0].RestoreCommand, "pg_restore")
+	})
+}
+
+func TestPhysicalDownloadAndCheckDownload(t *testing.T) {
+	e := setup(t)
+	jobID := e.createPhysicalPGJob(t, "pg-dl", job_entity.BackupModePhysical, "7d", 7)
+
+	fullTags := append([]string{fmt.Sprintf("job:%d", jobID)}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123456", PGMajor: 18,
+	})...)
+	incTags := append([]string{fmt.Sprintf("job:%d", jobID)}, pgphysical.FormatTags(pgphysical.Meta{
+		Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: physFullID, SystemID: "123456", PGMajor: 18,
+	})...)
+	damagedTags := []string{fmt.Sprintf("job:%d", jobID), pgphysical.TagMode}
+	logicalTags := []string{fmt.Sprintf("job:%d", jobID)}
+
+	snapsJSON := mustMarshalSnaps(t,
+		makeSnapObj(physFullID, time.Date(2026, 10, 12, 3, 0, 0, 0, time.UTC), []string{"/" + pgphysical.SnapshotPath}, fullTags, nil),
+		makeSnapObj(physInc2ID, time.Date(2026, 10, 13, 3, 0, 0, 0, time.UTC), []string{"/" + pgphysical.SnapshotPath}, incTags, nil),
+		makeSnapObj(physDamaged, time.Date(2026, 10, 14, 3, 0, 0, 0, time.UTC), []string{"/" + pgphysical.SnapshotPath}, damagedTags, nil),
+		makeSnapObj(physLogical, time.Date(2026, 10, 11, 3, 0, 0, 0, time.UTC), []string{"/postgres/app.dump"}, logicalTags, nil),
+	)
+	tarBytes := makeTar(t, tarFile{name: "PG_VERSION", data: []byte("18\n")})
+	dumpBytes := randomBytes(t, 512)
+
+	e.fake.On(resticSub("snapshots"), executor.Step{Output: snapsJSON})
+	e.fake.On(resticOn("ls", "/postgres/physical.tar"), executor.Step{Output: lsHeader + lsNode("file", "/postgres/physical.tar", int64(len(tarBytes)))})
+	e.fake.On(resticOn("dump", "/postgres/physical.tar"), executor.Step{Output: string(tarBytes)})
+	e.fake.On(resticOn("ls", "/postgres/app.dump"), executor.Step{Output: lsHeader + lsNode("file", "/postgres/app.dump", int64(len(dumpBytes)))})
+	e.fake.On(resticOn("dump", "/postgres/app.dump"), executor.Step{Output: string(dumpBytes)})
+
+	t.Run("全量与增量物理快照生成唯一 .tar 文件名且与 List 一致", func(t *testing.T) {
+		listResp := &snapapi.ListResponse{}
+		require.NoError(t, e.mux.Do(e.ctx, &snapapi.ListRequest{ID: jobID}, listResp))
+		var incItem *snapapi.Item
+		for _, it := range listResp.Snapshots {
+			if it.ID == physInc2ID {
+				incItem = it
+			}
+		}
+		require.NotNil(t, incItem)
+		require.NotNil(t, incItem.Physical)
+		require.Len(t, incItem.Physical.Chain, 2)
+
+		rFull := e.download(t, jobID, physFullID, false, incItem.Physical.Chain[0].Path)
+		require.Equal(t, http.StatusOK, rFull.Status)
+		require.NoError(t, rFull.Err)
+		assert.Contains(t, rFull.Header.Get("Content-Disposition"), incItem.Physical.Chain[0].Filename)
+		assert.Contains(t, incItem.Physical.RestoreCommand, incItem.Physical.Chain[0].Filename)
+		assert.Equal(t, "pg-dl-full-1-11111111.tar", incItem.Physical.Chain[0].Filename)
+		assert.Equal(t, tarBytes, rFull.Body)
+
+		rInc := e.download(t, jobID, physInc2ID, false, incItem.Physical.Chain[1].Path)
+		require.Equal(t, http.StatusOK, rInc.Status)
+		require.NoError(t, rInc.Err)
+		assert.Contains(t, rInc.Header.Get("Content-Disposition"), incItem.Physical.Chain[1].Filename)
+		assert.Contains(t, incItem.Physical.RestoreCommand, incItem.Physical.Chain[1].Filename)
+		assert.Equal(t, "pg-dl-inc-2-22222222.tar", incItem.Physical.Chain[1].Filename)
+		assert.Equal(t, tarBytes, rInc.Body)
+	})
+
+	t.Run("元数据损坏的物理快照使用兜底文件名下载", func(t *testing.T) {
+		r := e.download(t, jobID, physDamaged, false, "/postgres/physical.tar")
+		require.Equal(t, http.StatusOK, r.Status)
+		require.NoError(t, r.Err)
+		assert.Contains(t, r.Header.Get("Content-Disposition"), "pg-dl-physical-55555555.tar")
+	})
+
+	t.Run("同一物理任务下的历史逻辑快照保持原下载名", func(t *testing.T) {
+		r := e.download(t, jobID, physLogical, false, "/postgres/app.dump")
+		require.Equal(t, http.StatusOK, r.Status)
+		require.NoError(t, r.Err)
+		assert.Contains(t, r.Header.Get("Content-Disposition"), "app.dump")
+		assert.Equal(t, dumpBytes, r.Body)
+	})
+
+	t.Run("物理快照预检通过且不触发 dump", func(t *testing.T) {
+		before := len(dumpCalls(e.fake))
+		r := e.fetch(t, "download/check", jobID, physInc2ID, false, "/postgres/physical.tar")
+		require.Equal(t, http.StatusOK, r.Status)
+		assert.Equal(t, 0, jsonCode(t, r))
+		assert.Len(t, dumpCalls(e.fake), before)
+	})
+
+	t.Run("物理快照路径不存在时预检返回普通错误且无半截文件", func(t *testing.T) {
+		e.fake.On(resticOn("ls", "/postgres/missing.tar"), executor.Step{Output: lsHeader})
+		r := e.fetch(t, "download/check", jobID, physInc2ID, false, "/postgres/missing.tar")
 		assert.Equal(t, code.SnapshotPathNotFound, jsonCode(t, r))
 	})
 }

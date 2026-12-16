@@ -1756,12 +1756,15 @@ definitions:
         description: 完整快照 ID；ShortID 是前 8 位，面板显示用
         type: string
       paths:
-        description: 快照里记录的路径：文件任务是镜像目录，数据库任务是导出文件
+        description: 快照里记录的路径：文件任务是镜像目录，数据库任务是导出文件或物理归档
         items:
           type: string
         type: array
+      physical,omitempty:
+        $ref: '#/definitions/snapshot.PhysicalInfo'
+        description: PostgreSQL 物理备份快照的详情；非物理快照为空
       reasons:
-        description: 被保留的原因，由任务的保留规则演算得出：last | daily | weekly | monthly；演算失败时为空
+        description: 被保留的原因，由任务的保留规则演算得出：last | daily | weekly | monthly | dependency；演算失败时为空
         items:
           type: string
         type: array
@@ -1775,6 +1778,10 @@ definitions:
     type: object
   snapshot.ListResponse:
     properties:
+      backup_mode:
+        type: string
+      full_interval_days:
+        type: integer
       job_name:
         type: string
       snapshots:
@@ -1782,6 +1789,71 @@ definitions:
           $ref: '#/definitions/snapshot.Item'
         type: array
       source_type:
+        type: string
+    type: object
+  snapshot.PhysicalChainNode:
+    properties:
+      archive_size:
+        description: 可下载归档大小（字节）；-1 表示未知
+        type: integer
+      filename:
+        description: 服务端生成的唯一 .tar 下载文件名，与恢复步骤中文件名一致
+        type: string
+      id:
+        type: string
+      kind:
+        type: string
+      path:
+        type: string
+      restore_time:
+        type: integer
+      seq:
+        type: integer
+      short_id:
+        type: string
+      time:
+        type: integer
+    type: object
+  snapshot.PhysicalInfo:
+    properties:
+      archive_size:
+        description: 本节点可下载归档大小（字节）；-1 表示未知
+        type: integer
+      broken_reason:
+        description: 不可恢复时缺失或异常的环节说明；可恢复时为空
+        type: string
+      chain:
+        description: 恢复该时间点所需的有序快照节点（从全量到当前快照为止）；断链时仅包含现存片段
+        items:
+          $ref: '#/definitions/snapshot.PhysicalChainNode'
+        type: array
+      chain_id:
+        type: string
+      filename:
+        description: 本节点的服务端下载文件名（元数据损坏时回退为 <任务名>-physical-<短ID>.tar）
+        type: string
+      kind:
+        description: 备份类型：full | inc；元数据损坏无法判定时为空
+        type: string
+      parent_id:
+        type: string
+      path:
+        description: 本节点在快照内的归档路径（用于单节点下载/抢救）
+        type: string
+      pg_major:
+        type: integer
+      recoverable:
+        description: 祖先链是否完整可恢复
+        type: boolean
+      restore_command:
+        description: 可复制的物理恢复步骤与命令；不可恢复时为空
+        type: string
+      restore_time:
+        description: 该备份对应的恢复时间点（Unix 秒），优先取 restic summary.backup_end，缺失时回退运行完成时间或快照时间
+        type: integer
+      seq:
+        type: integer
+      system_id:
         type: string
     type: object
   sso.Binding:
