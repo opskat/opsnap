@@ -29,6 +29,7 @@ type resticMessage struct {
 	TotalBytesProcessed int64           `json:"total_bytes_processed"`
 	PercentDone         float64         `json:"percent_done"`
 	BytesDone           int64           `json:"bytes_done"`
+	TotalBytes          int64           `json:"total_bytes"`
 	Error               json.RawMessage `json:"error"`
 	During              string          `json:"during"`
 	Item                string          `json:"item"`
@@ -67,12 +68,17 @@ func (l *liveLog) resticWriter(res *resticResult, onProgress func(done int64)) *
 			res.snapshotID = m.SnapshotID
 			res.processed = m.TotalBytesProcessed
 			res.added = m.DataAdded
-			l.infof("restic 完成：处理 %d 字节，新增 %d 字节，快照 %s", m.TotalBytesProcessed, m.DataAdded, m.SnapshotID)
+			l.infof("restic 完成：处理 %s，新增 %s，快照 %s", fmtBytes(m.TotalBytesProcessed), fmtBytes(m.DataAdded), m.SnapshotID)
 		case "status":
 			if onProgress != nil {
 				onProgress(m.BytesDone)
 			}
-			l.infof("进度 %.1f%%", m.PercentDone*100)
+			// stdin 备份（数据库导出）restic 不知道总量，percent_done 恒为 0，只能报已处理量
+			if m.TotalBytes > 0 {
+				l.infof("进度 %.1f%%（已处理 %s）", m.PercentDone*100, fmtBytes(m.BytesDone))
+			} else {
+				l.infof("已处理 %s", fmtBytes(m.BytesDone))
+			}
 		case "error":
 			msg := m.errorText()
 			if m.Item != "" {
@@ -86,6 +92,24 @@ func (l *liveLog) resticWriter(res *resticResult, onProgress func(done int64)) *
 			l.infof("%s", line)
 		}
 	})
+}
+
+// fmtBytes 字节数的可读写法，与面板的 fmtBytes 一致：1024 进制，不足 100 保留一位小数，100 及以上取整
+func fmtBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB", "PB"}
+	v := float64(n) / 1024
+	i := 0
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	if v >= 100 {
+		return fmt.Sprintf("%.0f %s", v, units[i])
+	}
+	return fmt.Sprintf("%.1f %s", v, units[i])
 }
 
 // capBuffer 收集命令输出供解析，超过上限后丢弃，避免占满内存
