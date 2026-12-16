@@ -137,6 +137,19 @@ export function retentionSentence(r: RetentionRule, estimate?: number | null): s
   return `约 ${estimate} 个快照，最早 ${oldestText(r)}前`;
 }
 
+/** 物理增量任务保留的祖先快照提示（全量间隔非 0 时展示） */
+export const PHYSICAL_RETENTION_NOTE = "实际保留快照数会包含被增量依赖的祖先快照";
+
+/**
+ * 物理增量任务的保留一行：不估算固定快照数，只说保留范围和最早保留到的时刻。
+ * 实际的快照数还会加上被增量依赖的祖先。
+ */
+export function physicalRetentionSentence(r: RetentionRule): string {
+  if (r.preset === "7d") return "最近 7 天的全部备份";
+  if (r.preset === "30d") return "最近 30 天的全部备份";
+  return `${r.preset === "long" ? "长期" : "自定义规则"}，最早 ${oldestText(r)}前`;
+}
+
 export type MarkKind = "day" | "week" | "month";
 export interface TimelineMark {
   /** 0 最早，100 现在 */

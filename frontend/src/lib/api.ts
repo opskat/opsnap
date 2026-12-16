@@ -524,6 +524,8 @@ export interface SFTPHostKey {
 
 export type JobSourceType = "mysql" | "postgres" | "redis" | "mongodb" | "files";
 export type JobConnMode = "ssh" | "direct";
+/** PostgreSQL 备份方式：逻辑导出（默认）| 物理增量（整集群） */
+export type JobBackupMode = "logical" | "physical";
 export type ScheduleKind = "hourly" | "6h" | "daily" | "weekly" | "cron";
 export type JobCompression = "auto" | "max" | "off";
 
@@ -548,11 +550,18 @@ export interface JobAdvanced {
   bandwidth_kbps: number;
   compression: JobCompression | "";
   extra_args: string[] | null;
+  /**
+   * PostgreSQL 物理备份的全量间隔天数（0–365）。请求未传默认 7，显式传 0 表示只首次全量、之后一直增量；
+   * 响应总是具体值
+   */
+  full_interval_days?: number | null;
 }
 /** 提交的任务配置；新建、修改、测试、读库都带这一组字段 */
 export interface JobInput {
   name: string;
   source_type: JobSourceType;
+  /** 省略或空表示逻辑导出；物理增量只对 PostgreSQL 有效 */
+  backup_mode?: JobBackupMode;
   server_id: number;
   conn_mode: JobConnMode;
   db_host: string;
@@ -638,11 +647,26 @@ export interface JobPathsResult {
   reason_label: string;
   message: string;
 }
-export type JobCheckKey = "ssh" | "db_reach" | "db_auth" | "db_privs" | "paths" | "repo";
+export type JobCheckKey =
+  | "ssh"
+  | "db_reach"
+  | "db_auth"
+  | "db_privs"
+  | "pg_version"
+  | "pg_client"
+  | "pg_wal_level"
+  | "pg_replication"
+  | "pg_summarize_wal"
+  | "pg_tablespaces"
+  | "pg_wal_keep_size"
+  | "paths"
+  | "repo";
 export interface JobCheck {
   key: JobCheckKey;
   label: string;
   ok: boolean;
+  /** ok 为 true 且 warning 为 true 时是警告态：能继续用，但不把整体结果置为失败 */
+  warning: boolean;
   /** 前面的检查失败，这一项没有执行 */
   skipped: boolean;
   reason: string;

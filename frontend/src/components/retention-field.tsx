@@ -8,12 +8,15 @@ export function RetentionField({
   estimate,
   onChange,
   describedBy,
+  note,
 }: {
   rule: RetentionRule;
   /** 稳定后保留的快照数；算不出来时为 null */
   estimate: number | null;
   onChange: (r: RetentionRule) => void;
   describedBy?: string;
+  /** 估算之外的补充说明，例如物理增量任务的祖先快照 */
+  note?: string;
 }) {
   if (rule.preset === "7d" || rule.preset === "30d") {
     return (
@@ -23,6 +26,7 @@ export function RetentionField({
           {estimate != null && <span className="ml-1 text-ink-3">共约 {estimate} 个快照。</span>}
         </p>
         <Timeline rule={rule} />
+        {note && <p className="mt-2 text-xs text-ink-3">{note}</p>}
       </div>
     );
   }
@@ -63,6 +67,7 @@ export function RetentionField({
       </ul>
       <Timeline rule={rule} />
       {estimate != null && <p className="mt-2 text-xs text-ink-3">共约 {estimate} 个快照，其余自动删除。</p>}
+      {note && <p className="mt-2 text-xs text-ink-3">{note}</p>}
     </div>
   );
 }

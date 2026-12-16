@@ -84,6 +84,33 @@ const TEST_OK = {
   checks: TEST_FAIL.checks.map((c) => ({ ...c, ok: true, skipped: false, reason: "", fix: "" })),
 };
 
+const PG = {
+  ...JOB,
+  id: 6,
+  name: "superdog",
+  source_type: "postgres",
+  backup_mode: "logical",
+  db_port: 5432,
+  databases: ["superdog"],
+  advanced: { ...JOB.advanced, full_interval_days: 7 },
+};
+const PG_PHYSICAL = { ...PG, backup_mode: "physical" };
+const TEST_WARN = {
+  ok: true,
+  checks: [
+    { key: "ssh", label: "SSH 隧道 web-01", ok: true, warning: false, skipped: false, reason: "", fix: "" },
+    {
+      key: "pg_wal_keep_size",
+      label: "WAL 保留量",
+      ok: true,
+      warning: true,
+      skipped: false,
+      reason: "wal_keep_size 为 0，备份期间产生的 WAL 可能被提前清理",
+      fix: "ALTER SYSTEM SET wal_keep_size = '2GB';\nSELECT pg_reload_conf();",
+    },
+  ],
+};
+
 const BASE = {
   "GET /servers": ok({ list: [WEB01, DEAD] }),
   "GET /repos": ok({ list: [NAS, NAS_OFF] }),
@@ -848,5 +875,104 @@ describe("路由", () => {
     expect(await screen.findByRole("heading", { name: "编辑备份任务" })).toBeInTheDocument();
     expect(screen.getByLabelText("名称")).toHaveValue("商城数据库");
     expect(screen.getByLabelText("密码")).toHaveAttribute("placeholder", "已设置，留空保持不变");
+  });
+});
+
+describe("PostgreSQL 备份方式", () => {
+  it("PostgreSQL 可切换备份方式；物理模式隐藏库列表与附加参数，也不再读库列表", async () => {
+    const m = editJob({}, PG);
+    const user = userEvent.setup();
+    await ready();
+    const modes = screen.getByRole("radiogroup", { name: "备份方式" });
+    expect(within(modes).getByRole("radio", { name: "逻辑导出" })).toBeChecked();
+    // 逻辑导出照旧读库列表
+    await screen.findByRole("checkbox", { name: "shop" }, { timeout: 3000 });
+    expect(text(row("来源"))).toContain("superdog");
+    const reads = m.find("POST", "/jobs/databases").length;
+
+    await user.click(within(modes).getByRole("radio", { name: "物理增量（整集群）" }));
+    expect(screen.queryByRole("group", { name: "库" })).not.toBeInTheDocument();
+    expect(screen.getByText("备份整个 PostgreSQL 集群，不能选择单个数据库。")).toBeInTheDocument();
+    expect(text(row("来源"))).toContain("整个集群");
+    // 过了自动读库列表的防抖窗口，仍然没有新请求
+    await new Promise((r) => setTimeout(r, 400));
+    expect(m.find("POST", "/jobs/databases")).toHaveLength(reads);
+
+    await user.click(screen.getByRole("button", { name: /高级/ }));
+    expect(screen.getByLabelText("全量间隔（天）")).toHaveValue("7");
+    expect(screen.queryByLabelText("导出附加参数")).not.toBeInTheDocument();
+
+    // 切回逻辑导出：库列表和附加参数回来
+    await user.click(within(modes).getByRole("radio", { name: "逻辑导出" }));
+    expect(await screen.findByRole("group", { name: "库" }, { timeout: 3000 })).toBeInTheDocument();
+    expect(screen.getByLabelText("导出附加参数")).toBeInTheDocument();
+  });
+
+  it("非 PostgreSQL 任务没有备份方式", async () => {
+    editJob();
+    await ready();
+    expect(screen.queryByRole("radiogroup", { name: "备份方式" })).not.toBeInTheDocument();
+  });
+
+  it("全量间隔只接受 0–365 的整数；0 时警告并可原样保存", async () => {
+    const m = editJob({ "POST /jobs/test": ok(TEST_OK), "PUT /jobs/5": ok(PG_PHYSICAL) }, PG_PHYSICAL);
+    const user = userEvent.setup();
+    await ready();
+    await user.click(screen.getByRole("button", { name: /高级/ }));
+    const input = screen.getByLabelText("全量间隔（天）");
+
+    await user.clear(input);
+    await user.type(input, "366");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(input).toHaveAccessibleDescription(/0 到 365/);
+    expect(m.find("PUT", "/jobs/5")).toHaveLength(0);
+
+    await user.clear(input);
+    await user.type(input, "0");
+    expect(
+      screen.getByText(
+        "不自动做全量：增量链会持续变长，恢复需要整条链，且保留规则无法清理该链上的旧快照，存储占用会持续增长"
+      )
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "测试连接" }));
+    await screen.findByText("全部通过");
+    // 连接测试也要带当前（未保存）的备份方式，后端据此做物理前置检查
+    expect(m.find("POST", "/jobs/test")[0].body).toMatchObject({ backup_mode: "physical" });
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(m.find("PUT", "/jobs/5")).toHaveLength(1));
+    expect(m.find("PUT", "/jobs/5")[0].body).toMatchObject({
+      backup_mode: "physical",
+      databases: [],
+      advanced: { full_interval_days: 0, extra_args: [] },
+    });
+  });
+
+  it("警告态醒目显示、给出可复制修复，且不阻断保存", async () => {
+    const m = editJob({ "POST /jobs/test": ok(TEST_WARN), "PUT /jobs/5": ok(PG_PHYSICAL) }, PG_PHYSICAL);
+    const user = userEvent.setup();
+    await ready();
+    await user.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByText(/1 项警告/)).toBeInTheDocument();
+    expect(screen.getByLabelText("警告")).toBeInTheDocument();
+    expect(screen.getByText(/wal_keep_size 为 0/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制修复命令" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(m.find("PUT", "/jobs/5")).toHaveLength(1));
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("物理模式不再估算固定快照数，并提示祖先快照仍会保留", async () => {
+    editJob({}, PG_PHYSICAL);
+    await ready();
+    expect(text(row("保留"))).toBe("长期，最早 6 个月前");
+    expect(screen.queryByText(/^共约 \d+ 个快照/)).not.toBeInTheDocument();
+    expect(screen.getByText("实际保留快照数会包含被增量依赖的祖先快照")).toBeInTheDocument();
+  });
+
+  it("全量间隔为 0 时不提示祖先快照", async () => {
+    editJob({}, { ...PG_PHYSICAL, advanced: { ...PG_PHYSICAL.advanced, full_interval_days: 0 } });
+    await ready();
+    expect(screen.queryByText("实际保留快照数会包含被增量依赖的祖先快照")).not.toBeInTheDocument();
   });
 });
