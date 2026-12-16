@@ -4,10 +4,18 @@ import { AlertTriangle, ChevronRight, Download, File, Folder, FolderOpen } from 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { CodeBlock, Mono, Sheet, Skeleton } from "@/components/bits";
-import { api, errorMessage, type SnapshotEntry, type SnapshotItem } from "@/lib/api";
+import { api, errorMessage, type SnapshotEntry, type SnapshotItem, type SnapshotPhysicalNode } from "@/lib/api";
 import { downloadUrl } from "@/lib/download";
 import { fmtBytes } from "@/lib/format";
-import { fileSuffix, fmtSnapshotTime, pickedSummary, rootPath, withoutDescendants } from "@/lib/snapshots";
+import {
+  chainLabel,
+  fileSuffix,
+  fmtSnapshotTime,
+  physicalKindLabel,
+  pickedSummary,
+  rootPath,
+  withoutDescendants,
+} from "@/lib/snapshots";
 import { useLoad } from "@/lib/use-load";
 import { cn } from "@/lib/utils";
 import { LoadError } from "./settings";
@@ -19,11 +27,11 @@ const COLS = "grid-cols-[1fr_100px_120px]";
  * 这样仓库被锁、NAS 不可访问、快照或路径不存在时，原因显示在面板上，浏览器不会保存任何半截文件；
  * 也不用 fetch + blob，那会把整个文件缓冲在浏览器内存里。
  */
-function useDownload(jobId: number, sid: string) {
+function useDownload(jobId: number) {
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const start = React.useCallback(
-    async (paths: string[], gzip = false) => {
+    async (sid: string, paths: string[], gzip = false) => {
       setBusy(true);
       setError(null);
       try {
@@ -35,7 +43,7 @@ function useDownload(jobId: number, sid: string) {
         setBusy(false);
       }
     },
-    [jobId, sid]
+    [jobId]
   );
   return { busy, error, start };
 }
@@ -63,7 +71,7 @@ export function FilesPanel({ jobId, snapshot }: { jobId: number; snapshot: Snaps
   const [dirs, setDirs] = React.useState<Record<string, DirState>>({ [root]: { loading: true } });
   const [open, setOpen] = React.useState<Set<string>>(new Set());
   const [picked, setPicked] = React.useState<Map<string, SnapshotEntry>>(new Map());
-  const dl = useDownload(jobId, snapshot.id);
+  const dl = useDownload(jobId);
 
   const fetchDir = React.useCallback(
     (path: string) =>
@@ -157,7 +165,12 @@ export function FilesPanel({ jobId, snapshot }: { jobId: number; snapshot: Snaps
           <Button
             size="sm"
             disabled={!summary.count || dl.busy}
-            onClick={() => void dl.start(chosen.map((e) => e.path))}
+            onClick={() =>
+              void dl.start(
+                snapshot.id,
+                chosen.map((e) => e.path)
+              )
+            }
           >
             <Download />
             下载所选 (.tar.gz)
@@ -268,7 +281,7 @@ function Rows({
 export function ExportsPanel({ jobId, snapshot }: { jobId: number; snapshot: SnapshotItem }) {
   const load = React.useCallback(() => api.snapshots.exports(jobId, snapshot.id), [jobId, snapshot.id]);
   const { data, error, loading, reload } = useLoad(load);
-  const dl = useDownload(jobId, snapshot.id);
+  const dl = useDownload(jobId);
 
   if (error && !data) return <LoadError what="导出文件" message={error} onRetry={reload} />;
   if (loading && !data) return <Skeleton className="h-60" />;
@@ -289,7 +302,12 @@ export function ExportsPanel({ jobId, snapshot }: { jobId: number; snapshot: Sna
               <File className="size-4 text-ink-3" aria-hidden />
               <Mono className="min-w-0 flex-1 truncate text-[13.5px]">{f.filename}</Mono>
               <span className="text-[13px] text-ink-2 num">{fmtBytes(f.size)}</span>
-              <Button size="sm" variant="outline" disabled={dl.busy} onClick={() => void dl.start([f.path], f.gzip)}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={dl.busy}
+                onClick={() => void dl.start(snapshot.id, [f.path], f.gzip)}
+              >
                 <Download />
                 下载 {fileSuffix(f.filename)}
               </Button>
@@ -308,6 +326,96 @@ export function ExportsPanel({ jobId, snapshot }: { jobId: number; snapshot: Sna
             />
           ))}
           <p className="text-xs text-ink-2">opsnap 不会写回线上库，请手动执行；地址、账号和库名按目标环境替换。</p>
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+// ---------------------------------------------------------------- 物理快照
+
+/** 恢复链上的一个节点：序号、类型、时间、短 ID、归档大小与单节点下载入口 */
+function ChainRow({ node, busy, onDownload }: { node: SnapshotPhysicalNode; busy: boolean; onDownload: () => void }) {
+  return (
+    <li className="flex flex-wrap items-center gap-3 px-5 py-3">
+      <span className="w-14 text-xs text-ink-3 num">{node.seq > 0 ? `第 ${node.seq} 个` : "序号未知"}</span>
+      <span
+        className={cn(
+          "rounded px-1.5 py-0.5 text-[11px] font-medium",
+          node.kind === "full" ? "bg-brand-wash text-brand" : "bg-sunken text-ink-2"
+        )}
+      >
+        {physicalKindLabel(node)}
+      </span>
+      <span className="text-[13px] num">{fmtSnapshotTime(node.time)}</span>
+      <Mono className="text-xs text-ink-3">{node.short_id}</Mono>
+      <Mono className="min-w-0 flex-1 truncate text-[13px]" title={node.filename}>
+        {node.filename}
+      </Mono>
+      <span className="text-[12.5px] text-ink-2 num">
+        {node.archive_size >= 0 ? fmtBytes(node.archive_size) : "大小未知"}
+      </span>
+      <Button size="sm" variant="outline" disabled={busy} aria-label={`下载 ${node.filename}`} onClick={onDownload}>
+        <Download />
+        下载
+      </Button>
+    </li>
+  );
+}
+
+const PHYSICAL_JOB_HINT =
+  "opsnap 不会写回线上数据库；请在与备份相同主版本的环境中按步骤操作，地址、路径和端口按目标环境替换。";
+
+/**
+ * 物理快照：恢复时间点、有序恢复链（逐节点下载）与可复制的 pg_combinebackup 步骤。
+ * 链不完整时不给出完整恢复步骤，只保留现存节点的抢救下载，并说明缺失环节。
+ */
+export function PhysicalPanel({ jobId, snapshot }: { jobId: number; snapshot: SnapshotItem }) {
+  const info = snapshot.physical;
+  const dl = useDownload(jobId);
+  if (!info) return null;
+  const broken = !info.recoverable;
+  const restoreTime = info.restore_time || snapshot.time;
+  return (
+    <Sheet className="overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5 text-[13px]">
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="text-ink-2">恢复时间点</span>
+          <span className="font-medium num">{fmtSnapshotTime(restoreTime)}</span>
+          <span className="rounded bg-sunken px-1.5 py-0.5 text-[11px] text-ink-2">{physicalKindLabel(info)}</span>
+          <span className="text-[11px] text-ink-3">{chainLabel(info)}</span>
+          {info.pg_major > 0 && <span className="text-[11px] text-ink-3">PostgreSQL {info.pg_major}</span>}
+        </span>
+        <Mono className="text-xs text-ink-3">{snapshot.short_id}</Mono>
+      </div>
+      {broken ? (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 border-b border-fail/30 bg-fail-wash px-5 py-4 text-[13px]"
+        >
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-fail" aria-hidden />
+          <div>
+            <p className="font-medium text-fail">这个时间点不可恢复：备份链不完整</p>
+            <p className="mt-1">{info.broken_reason || "无法判断链顺序，缺少可恢复的祖先快照"}</p>
+            <p className="mt-1 text-ink-2">仍存在的单个快照文件可以逐个下载用于抢救；不提供完整恢复步骤。</p>
+          </div>
+        </div>
+      ) : (
+        <p className="border-b border-line px-5 py-3 text-xs text-ink-2">
+          仅能恢复到这次备份完成的时间点，不能恢复到两次备份之间的任意时刻。
+        </p>
+      )}
+      <div className="border-b border-line px-5 py-2 text-xs text-ink-3">恢复所需的快照</div>
+      <ol aria-label="恢复链" className="divide-y divide-line">
+        {info.chain.map((node) => (
+          <ChainRow key={node.id} node={node} busy={dl.busy} onDownload={() => void dl.start(node.id, [node.path])} />
+        ))}
+      </ol>
+      <DownloadError message={dl.error} />
+      {!broken && info.restore_command && (
+        <div className="flex flex-col gap-3 border-t border-line bg-sunken/50 p-5">
+          <CodeBlock title="恢复到临时 PostgreSQL 实例" text={info.restore_command} />
+          <p className="text-xs text-ink-2">{PHYSICAL_JOB_HINT}</p>
         </div>
       )}
     </Sheet>

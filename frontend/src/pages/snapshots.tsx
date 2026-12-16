@@ -1,16 +1,25 @@
 // 快照页：选择任务，左侧按时间列出快照（新增量、保留原因），右侧是文件树或数据库导出文件。
 import * as React from "react";
 import { Link, useSearchParams } from "react-router";
+import { TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { PageTitle, Sheet, Skeleton, TypeTile } from "@/components/bits";
 import { api, type JobItem, type SnapshotItem } from "@/lib/api";
 import { fmtBytes } from "@/lib/format";
-import { isFiles, sourceOf } from "@/lib/jobs";
-import { REASON_LABEL, addedPercent, fmtSnapshotTime } from "@/lib/snapshots";
+import { FULL_INTERVAL_ZERO_WARNING, isFiles, sourceOf } from "@/lib/jobs";
+import {
+  REASON_LABEL,
+  addedPercent,
+  chainLabel,
+  fmtSnapshotTime,
+  isPhysicalSnapshot,
+  noFullIntervalWarning,
+  physicalKindLabel,
+} from "@/lib/snapshots";
 import { useLoad } from "@/lib/use-load";
 import { cn } from "@/lib/utils";
-import { ExportsPanel, FilesPanel } from "./snapshot-panels";
+import { ExportsPanel, FilesPanel, PhysicalPanel } from "./snapshot-panels";
 import { LoadError } from "./settings";
 
 export function SnapshotsPage() {
@@ -103,7 +112,9 @@ function SnapshotBrowser({ job, picker }: { job: JobItem; picker: React.ReactNod
     body = (
       <div className="grid gap-6 lg:grid-cols-[340px_1fr]">
         <SnapshotList snapshots={snapshots} selectedId={snap.id} onSelect={setSelectedId} />
-        {isFiles(job.source_type) ? (
+        {isPhysicalSnapshot(snap) ? (
+          <PhysicalPanel key={snap.id} jobId={job.id} snapshot={snap} />
+        ) : isFiles(job.source_type) ? (
           <FilesPanel key={snap.id} jobId={job.id} snapshot={snap} />
         ) : (
           <ExportsPanel key={snap.id} jobId={job.id} snapshot={snap} />
@@ -122,6 +133,18 @@ function SnapshotBrowser({ job, picker }: { job: JobItem; picker: React.ReactNod
           </span>
         )}
       </div>
+      {data && noFullIntervalWarning(data) && (
+        <div
+          role="status"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-warn-fill/50 bg-warn-wash px-4 py-3 text-[13px]"
+        >
+          <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
+          <div>
+            <p className="font-medium text-warn">这个任务不会自动做全量</p>
+            <p className="mt-0.5 text-ink-2">{FULL_INTERVAL_ZERO_WARNING}</p>
+          </div>
+        </div>
+      )}
       {body}
     </>
   );
@@ -178,6 +201,24 @@ function SnapshotList({
                     ))}
                   </span>
                 </div>
+                {isPhysicalSnapshot(s) && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span
+                      className={cn(
+                        "rounded px-1.5 py-0.5 font-medium",
+                        s.physical.kind === "full" ? "bg-brand-wash text-brand" : "bg-sunken text-ink-2"
+                      )}
+                    >
+                      {physicalKindLabel(s.physical)}
+                    </span>
+                    <span className="min-w-0 truncate text-ink-3" title={`链 ${s.physical.chain_id}`}>
+                      {chainLabel(s.physical)}
+                    </span>
+                    {!s.physical.recoverable && (
+                      <span className="rounded bg-fail-wash px-1.5 py-0.5 text-fail">不可恢复</span>
+                    )}
+                  </div>
+                )}
               </button>
             </li>
           );

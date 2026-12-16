@@ -1,12 +1,36 @@
 // 快照页的辅助函数。纯函数，不依赖界面。
-import type { SnapshotEntry, SnapshotItem, SnapshotReason } from "./api";
+import type { SnapshotEntry, SnapshotItem, SnapshotList, SnapshotPhysical, SnapshotReason } from "./api";
 
 export const REASON_LABEL: Record<SnapshotReason, string> = {
   last: "最近",
   daily: "每天",
   weekly: "每周",
   monthly: "每月",
+  dependency: "被后续增量依赖",
 };
+
+const PHYSICAL_KIND_LABEL: Record<string, string> = { full: "全量", inc: "增量" };
+
+/** 物理快照按单个快照自身的标签判定，不能按任务当前的备份方式一刀切 */
+export function isPhysicalSnapshot(snap: Pick<SnapshotItem, "physical">): snap is { physical: SnapshotPhysical } {
+  return !!snap.physical;
+}
+
+/** 物理快照的备份类型文字；元数据损坏无法判定时为「类型未知」 */
+export function physicalKindLabel(p: Pick<SnapshotPhysical, "kind">): string {
+  return PHYSICAL_KIND_LABEL[p.kind] ?? "类型未知";
+}
+
+/** 物理快照的所属链与链内位置，例如「链 ch-… · 第 2 个」 */
+export function chainLabel(p: Pick<SnapshotPhysical, "chain_id" | "seq">): string {
+  const chain = p.chain_id ? `链 ${p.chain_id}` : "链未知";
+  return p.seq > 0 ? `${chain} · 第 ${p.seq} 个` : chain;
+}
+
+/** 物理模式且全量间隔为 0 的任务要持续提醒不会自动做全量 */
+export function noFullIntervalWarning(list: Pick<SnapshotList, "backup_mode" | "full_interval_days">): boolean {
+  return list.backup_mode === "physical" && list.full_interval_days === 0;
+}
 
 /** 新增量相对最大值的百分比（0-100）。未知（负数）和 0 不画条；有数据时至少露出 2% */
 export function addedPercent(added: number, max: number): number {
