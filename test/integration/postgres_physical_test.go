@@ -280,10 +280,10 @@ func (s *suite) testPGPhysicalChainRestore(t *testing.T) {
 	pgWaitWALSummaryReady(t, hostPostgres)
 	wantT1 := pgContent(t, hostPostgres)
 
-	_, snapInc1 := s.backupPGPhysicalOne(t, job.ID, "success")
+	runInc1, snapInc1 := s.backupPGPhysicalOne(t, job.ID, "success")
 	if snapInc1.Chain == nil || snapInc1.Chain.Kind != "inc" || snapInc1.Chain.Seq != 2 ||
 		snapInc1.Chain.ParentID != snapFull.ID || snapInc1.Chain.ChainID != snapFull.Chain.ChainID {
-		t.Fatalf("第二次物理备份应为同链增量 seq=2，实际 %+v", snapInc1.Chain)
+		t.Fatalf("第二次物理备份应为同链增量 seq=2，实际 %+v；日志：\n%s", snapInc1.Chain, s.api.runLog(t, runInc1.ID))
 	}
 	if !snapInc1.Chain.Recoverable || len(snapInc1.Chain.Chain) != 2 {
 		t.Fatalf("增量 1 链应完整且含 2 个节点：%+v", snapInc1.Chain)

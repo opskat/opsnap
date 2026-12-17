@@ -3,6 +3,7 @@ package run_svc
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -410,21 +411,24 @@ func (pgPhysicalEngine) ClassifyFailure(ctx context.Context, conn cmdbuild.DBCon
 // ---- 状态编解码 ----
 
 // pgState 引擎状态的 JSON 结构：链节点、快照 ID 与 backup_manifest
+// pgState PostgreSQL 引擎保存的状态格式。Manifest 用 base64 存原文：backup_manifest 的
+// Manifest-Checksum 按原始字节计算，json.RawMessage 会在 Marshal 时被压缩空白，任何重新序列化
+// 都会让 pg_basebackup --incremental 因校验不符拒绝这份清单
 type pgState struct {
-	Engine   string          `json:"engine"`
-	Kind     string          `json:"kind"`
-	ChainID  string          `json:"chain_id"`
-	Seq      int             `json:"seq"`
-	ParentID string          `json:"parent_id,omitempty"`
-	Identity string          `json:"identity"`
-	Snapshot string          `json:"snapshot"`
-	Manifest json.RawMessage `json:"manifest"`
+	Engine   string `json:"engine"`
+	Kind     string `json:"kind"`
+	ChainID  string `json:"chain_id"`
+	Seq      int    `json:"seq"`
+	ParentID string `json:"parent_id,omitempty"`
+	Identity string `json:"identity"`
+	Snapshot string `json:"snapshot"`
+	Manifest string `json:"manifest"`
 }
 
 func (pgPhysicalEngine) EncodeState(node chain.Node, snapshotID string, payload []byte) ([]byte, error) {
 	return json.Marshal(pgState{
 		Engine: node.Engine, Kind: node.Kind, ChainID: node.ChainID, Seq: node.Seq, ParentID: node.ParentID,
-		Identity: node.Identity, Snapshot: snapshotID, Manifest: payload,
+		Identity: node.Identity, Snapshot: snapshotID, Manifest: base64.StdEncoding.EncodeToString(payload),
 	})
 }
 
@@ -440,7 +444,11 @@ func (pgPhysicalEngine) ParseState(raw []byte) (chain.Node, string, []byte, erro
 	if err := node.Validate(); err != nil {
 		return chain.Node{}, "", nil, fmt.Errorf("增量备份状态里的链节点无效：%w", err)
 	}
-	return node, st.Snapshot, st.Manifest, nil
+	manifest, err := base64.StdEncoding.DecodeString(st.Manifest)
+	if err != nil {
+		return chain.Node{}, "", nil, fmt.Errorf("增量备份状态里的 backup_manifest 不是合法 base64：%w", err)
+	}
+	return node, st.Snapshot, manifest, nil
 }
 
 // ---- WAL Summary 覆盖判断（PostgreSQL 17/18 增量备份的前置条件） ----

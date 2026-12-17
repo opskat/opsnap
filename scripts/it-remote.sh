@@ -130,11 +130,12 @@ build) build ;;
 up) up ;;
 status) status ;;
 test) run_tests main '^(TestImageTools|TestIntegration)$' ;;
+test-pg) run_tests main '^TestIntegration$/^postgres_physical$' ;;
 rekey) rekey ;;
 test-rekeyed) run_tests rekeyed '^TestHostKeyChanged$' ;;
 down) down ;;
 *)
-	echo "用法：$0 [all|build|up|status|test|rekey|test-rekeyed|down]" >&2
+	echo "用法：$0 [all|build|up|status|test|test-pg|rekey|test-rekeyed|down]" >&2
 	exit 2
 	;;
 esac

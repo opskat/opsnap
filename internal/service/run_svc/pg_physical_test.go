@@ -320,7 +320,8 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 					assert.Equal(t, testFullID1, meta.ParentID)
 					require.Len(t, mr.inPaths, 1)
 					assert.Equal(t, os.FileMode(0o600), mr.inModes[0], "临时输入清单权限必须为 0600")
-					assert.JSONEq(t, string(prevRaw), string(mr.inContents[0]), "传给 --incremental 的应是上一次备份的清单")
+					// 必须逐字节一致：backup_manifest 的 Manifest-Checksum 按原始字节计算，任何重新序列化都会让 pg_basebackup --incremental 拒绝
+					assert.Equal(t, prevRaw, mr.inContents[0], "传给 --incremental 的应是上一次备份的清单原文")
 					_, statErr := os.Stat(mr.inPaths[0])
 					assert.True(t, os.IsNotExist(statErr), "临时输入清单应已删除")
 				} else {
