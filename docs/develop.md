@@ -28,7 +28,7 @@ internal/controller/<域>_ctr/   只做校验和转发
 internal/service/<域>_svc/      业务逻辑：接口 + 单例访问器
 internal/repository/<域>_repo/  数据访问；mockgen 生成 mock_<域>_repo/
 internal/model/entity/<域>_entity/  GORM 实体与简单业务规则
-internal/pkg/              无业务状态的库：secret、cmdbuild、executor、retention、sshconn、code（错误码）、archtest（架构门禁）
+internal/pkg/              无业务状态的库：secret、cmdbuild、executor、retention、chain（增量备份链的引擎无关模型）、pgphysical（PostgreSQL 物理增量引擎）、sshconn、code（错误码）、archtest（架构门禁）
 migrations/                gormigrate 迁移，文件名 YYYYMMDDNNNN_<名称>.go，在 migrations.go 的列表里登记
 web/                       内嵌前端：web/dist 是 make build 复制进来的产物（git 只跟踪 .keep），缺产物时回退 web/placeholder
 frontend/                  React + shadcn/ui；src/components/ui 由 shadcn CLI 生成，@ 指向 src/
