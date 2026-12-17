@@ -25,7 +25,6 @@ import (
 	"github.com/opskat/opsnap/internal/model/entity/notify_entity"
 	"github.com/opskat/opsnap/internal/model/entity/run_entity"
 	"github.com/opskat/opsnap/internal/model/entity/setting_entity"
-	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/code"
 	"github.com/opskat/opsnap/internal/pkg/executor"
 	"github.com/opskat/opsnap/internal/pkg/repolock"
@@ -90,8 +89,6 @@ type Deps struct {
 	Self string
 	// ListDatabases 运行时展开「全部，含以后新建」
 	ListDatabases func(ctx context.Context, j *job_entity.Job, addr string) ([]string, error)
-	// InspectPGPhysical 查询 PostgreSQL 物理备份运行时状态（集群标识、主版本、summarize_wal 与 WAL Summary）
-	InspectPGPhysical func(ctx context.Context, conn cmdbuild.DBConn) (PGPhysicalInfo, error)
 	// Notify 发送通知
 	Notify func(ctx context.Context, e notify_svc.Event) error
 	// Stale 太久没有成功的任务
@@ -133,9 +130,6 @@ func newRun(d Deps) *runSvc {
 	}
 	if d.ListDatabases == nil {
 		d.ListDatabases = job_svc.ListDatabases
-	}
-	if d.InspectPGPhysical == nil {
-		d.InspectPGPhysical = inspectPGPhysical
 	}
 	if d.Notify == nil {
 		d.Notify = notify_svc.Send

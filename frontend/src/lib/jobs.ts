@@ -52,17 +52,17 @@ export const SCHEDULE_LABEL: Record<ScheduleKind, string> = {
 export const DEFAULT_TIMEOUT_SEC = 7200;
 export const COMPRESSION_LABEL: Record<JobCompression, string> = { auto: "自动", max: "最大", off: "关闭" };
 
-/** PostgreSQL 备份方式 */
+/** PostgreSQL 的备份方式；其他数据源始终是逻辑导出 */
 export const BACKUP_MODE_LABEL: Record<JobBackupMode, string> = {
   logical: "逻辑导出",
-  physical: "物理增量（整集群）",
+  incremental: "增量（整集群）",
 };
 /** 全量间隔默认值，与后端 DefaultFullIntervalDays 一致 */
 export const DEFAULT_FULL_INTERVAL_DAYS = 7;
 /** 全量间隔上限，与后端 MaxFullIntervalDays 一致 */
 export const MAX_FULL_INTERVAL_DAYS = 365;
-/** 物理模式代替库列表的说明 */
-export const PHYSICAL_CLUSTER_HINT = "备份整个 PostgreSQL 集群，不能选择单个数据库。";
+/** 增量模式代替库列表的说明（当前只有 PostgreSQL 支持增量） */
+export const INCREMENTAL_CLUSTER_HINT = "备份整个 PostgreSQL 集群，不能选择单个数据库。";
 /** 全量间隔为 0 时的完整警告 */
 export const FULL_INTERVAL_ZERO_WARNING =
   "不自动做全量：增量链会持续变长，恢复需要整条链，且保留规则无法清理该链上的旧快照，存储占用会持续增长";
@@ -127,9 +127,9 @@ export function emptyJobForm(repoId = 0): JobForm {
   };
 }
 
-/** 物理增量：PostgreSQL 且选了物理方式 */
-export function isPhysical(f: Pick<JobForm, "source_type" | "backup_mode">): boolean {
-  return f.source_type === "postgres" && f.backup_mode === "physical";
+/** 增量备份：数据源支持增量引擎且选了增量方式 */
+export function isIncremental(f: Pick<JobForm, "source_type" | "backup_mode">): boolean {
+  return f.source_type === "postgres" && f.backup_mode === "incremental";
 }
 
 /** 全量间隔天数；空、不是整数或超出 0–365 时返回 null */
@@ -154,7 +154,7 @@ export function formFromItem(j: JobItem): JobForm {
   return {
     name: j.name,
     source_type: j.source_type,
-    backup_mode: j.backup_mode === "physical" ? "physical" : "logical",
+    backup_mode: j.backup_mode === "incremental" ? "incremental" : "logical",
     conn_mode: j.conn_mode || "ssh",
     server_id: j.server_id,
     db_addr: isDb ? hostPort(j.db_host, j.db_port) : "",
@@ -260,9 +260,9 @@ export function firstError(errs: FieldErrors, ...keys: string[]): string | null 
 export function buildInput(f: JobForm): { input: JobInput; errors: FieldErrors } {
   const errors: FieldErrors = {};
   const files = isFiles(f.source_type);
-  const physical = isPhysical(f);
+  const incremental = isIncremental(f);
   // 全量间隔只对物理模式有用；无效时先记下错误，不提交这个字段
-  const interval = physical ? fullIntervalDaysOf(f) : null;
+  const interval = incremental ? fullIntervalDaysOf(f) : null;
   let host = "";
   let port = 0;
   if (!files) {
@@ -275,15 +275,15 @@ export function buildInput(f: JobForm): { input: JobInput; errors: FieldErrors }
   const input: JobInput = {
     name: f.name.trim(),
     source_type: f.source_type,
-    backup_mode: physical ? "physical" : "logical",
+    backup_mode: incremental ? "incremental" : "logical",
     server_id: files || f.conn_mode === "ssh" ? f.server_id : 0,
     conn_mode: files ? "ssh" : f.conn_mode,
     db_host: host,
     db_port: port,
     db_user: files ? "" : f.db_user.trim(),
     db_password: files ? "" : password,
-    databases: physical || files || f.all_databases || !hasDatabaseList(f.source_type) ? [] : f.databases,
-    all_databases: !physical && !files && hasDatabaseList(f.source_type) && f.all_databases,
+    databases: incremental || files || f.all_databases || !hasDatabaseList(f.source_type) ? [] : f.databases,
+    all_databases: !incremental && !files && hasDatabaseList(f.source_type) && f.all_databases,
     auth_db: f.source_type === "mongodb" ? f.auth_db.trim() : "",
     paths: files ? f.paths.map((p) => p.trim()).filter(Boolean) : [],
     excludes: files ? f.excludes : [],
@@ -294,13 +294,13 @@ export function buildInput(f: JobForm): { input: JobInput; errors: FieldErrors }
       timeout_sec: f.timeout_sec,
       bandwidth_kbps: Number.isFinite(bw) && bw > 0 ? Math.round(bw * 1024) : 0,
       compression: f.compression,
-      extra_args: physical ? [] : f.extra_args.split(/\s+/).filter(Boolean),
+      extra_args: incremental ? [] : f.extra_args.split(/\s+/).filter(Boolean),
       // 物理模式总是显式提交（包括 0）；逻辑导出省略，由后端保留原值或按默认 7
       ...(interval != null ? { full_interval_days: interval } : {}),
     },
     paused: f.paused,
   };
-  if (physical && interval == null) {
+  if (incremental && interval == null) {
     errors["advanced.full_interval_days"] = ["全量间隔写成 0 到 365 的整数，0 表示只首次全量，之后一直增量"];
   }
   if (f.bandwidth_mb.trim() !== "" && !(Number.isFinite(bw) && bw >= 0)) {
@@ -327,7 +327,7 @@ export function connSignature(f: JobForm): string {
 /** 连接信息已经填全，可以读库列表 */
 export function connReady(f: JobForm): boolean {
   if (!hasDatabaseList(f.source_type)) return false;
-  if (isPhysical(f)) return false;
+  if (isIncremental(f)) return false;
   if (f.conn_mode === "ssh" && f.server_id <= 0) return false;
   if (!parseAddr(f.db_addr)) return false;
   return f.db_user.trim() !== "";
@@ -389,7 +389,7 @@ export function advancedSummary(f: JobForm): string {
     f.bandwidth_mb.trim() && Number(f.bandwidth_mb) > 0 ? `限速 ${f.bandwidth_mb} MB/s` : "不限速",
     `${COMPRESSION_LABEL[f.compression]}压缩`,
   ];
-  if (isPhysical(f)) {
+  if (isIncremental(f)) {
     const n = fullIntervalDaysOf(f);
     parts.push(n === 0 ? "不自动全量" : n != null ? `每 ${n} 天全量` : "全量间隔待填");
   } else {
@@ -415,7 +415,7 @@ export function sourceSummary(f: JobForm, serverName: string): { main: string; d
   }
   const main = f.conn_mode === "ssh" ? `${server} 隧道 → ${addr}` : `直连 ${addr}`;
   let detail: string;
-  if (isPhysical(f)) detail = "整个集群";
+  if (isIncremental(f)) detail = "整个集群";
   else if (!hasDatabaseList(f.source_type)) detail = "整个实例";
   else if (f.all_databases) detail = "全部库";
   else detail = f.databases.join("、") || "未选库";
@@ -427,7 +427,7 @@ export function jobTarget(
   j: Pick<JobItem, "source_type" | "backup_mode" | "paths" | "databases" | "all_databases">
 ): string {
   if (j.source_type === "files") return (j.paths ?? []).join("、");
-  if (j.source_type === "postgres" && j.backup_mode === "physical") return "整个集群";
+  if (j.source_type === "postgres" && j.backup_mode === "incremental") return "整个集群";
   if (j.source_type === "redis") return "整个实例";
   if (j.all_databases) return "全部库";
   return (j.databases ?? []).join("、");

@@ -55,7 +55,7 @@ const ITEM = {
   id: 5,
   name: "superdog",
   source_type: "postgres",
-  backup_mode: "physical",
+  backup_mode: "incremental",
   server_id: 1,
   server_name: "web-01",
   conn_mode: "ssh",
@@ -91,7 +91,7 @@ function pgPhysical(over: Partial<JobForm> = {}): JobForm {
     conn_mode: "direct",
     db_addr: "10.0.0.5:5432",
     db_user: "backup",
-    backup_mode: "physical",
+    backup_mode: "incremental",
     databases: ["superdog"],
     all_databases: false,
     extra_args: "--verbose",
@@ -109,7 +109,7 @@ describe("备份方式与全量间隔", () => {
   it("物理模式提交 backup_mode，库列表与附加参数置空，全量间隔是整数", () => {
     const { input, errors } = buildInput(pgPhysical());
     expect(errors).toEqual({});
-    expect(input.backup_mode).toBe("physical");
+    expect(input.backup_mode).toBe("incremental");
     expect(input.databases).toEqual([]);
     expect(input.all_databases).toBe(false);
     expect(input.advanced.extra_args).toEqual([]);
@@ -182,7 +182,7 @@ describe("备份方式与全量间隔", () => {
 describe("formFromItem 读取备份方式", () => {
   it("已保存的物理任务带回物理方式与全量间隔（含 0）", () => {
     const f = formFromItem(ITEM);
-    expect(f.backup_mode).toBe("physical");
+    expect(f.backup_mode).toBe("incremental");
     expect(f.full_interval_days).toBe("0");
   });
 

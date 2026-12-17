@@ -6328,6 +6328,101 @@
         "setting.UpdateResponse": {
             "type": "object"
         },
+        "snapshot.ChainInfo": {
+            "type": "object",
+            "properties": {
+                "archive_size": {
+                    "description": "本节点可下载归档大小（字节）；-1 表示未知",
+                    "type": "integer"
+                },
+                "broken_reason": {
+                    "description": "不可恢复时缺失或异常的环节说明；可恢复时为空",
+                    "type": "string"
+                },
+                "chain": {
+                    "description": "恢复该时间点所需的有序快照节点（从全量到当前快照为止）；断链时仅包含现存片段",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/snapshot.ChainNode"
+                    }
+                },
+                "chain_id": {
+                    "type": "string"
+                },
+                "engine": {
+                    "description": "增量引擎名，例如 pg-physical",
+                    "type": "string"
+                },
+                "filename": {
+                    "description": "本节点的服务端下载文件名（元数据损坏时回退为 \u003c任务名\u003e-archive-\u003c短ID\u003e.tar）",
+                    "type": "string"
+                },
+                "identity": {
+                    "description": "引擎定义的集群身份（PostgreSQL 为 system_identifier/主版本）",
+                    "type": "string"
+                },
+                "kind": {
+                    "description": "备份类型：full | inc；元数据损坏无法判定时为空",
+                    "type": "string"
+                },
+                "parent_id": {
+                    "type": "string"
+                },
+                "path": {
+                    "description": "本节点在快照内的归档路径（用于单节点下载/抢救）",
+                    "type": "string"
+                },
+                "recoverable": {
+                    "description": "祖先链是否完整可恢复",
+                    "type": "boolean"
+                },
+                "restore_command": {
+                    "description": "可复制的恢复步骤与命令；不可恢复时为空",
+                    "type": "string"
+                },
+                "restore_time": {
+                    "description": "该备份对应的恢复时间点（Unix 秒），优先取 restic summary.backup_end，缺失时回退运行完成时间或快照时间",
+                    "type": "integer"
+                },
+                "seq": {
+                    "type": "integer"
+                }
+            }
+        },
+        "snapshot.ChainNode": {
+            "type": "object",
+            "properties": {
+                "archive_size": {
+                    "description": "可下载归档大小（字节）；-1 表示未知",
+                    "type": "integer"
+                },
+                "filename": {
+                    "description": "服务端生成的唯一 .tar 下载文件名，与恢复步骤中文件名一致",
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "kind": {
+                    "type": "string"
+                },
+                "path": {
+                    "type": "string"
+                },
+                "restore_time": {
+                    "type": "integer"
+                },
+                "seq": {
+                    "type": "integer"
+                },
+                "short_id": {
+                    "type": "string"
+                },
+                "time": {
+                    "type": "integer"
+                }
+            }
+        },
         "snapshot.CheckDownloadResponse": {
             "type": "object"
         },
@@ -6411,6 +6506,10 @@
                     "description": "本次新增的数据量；-1 表示未知。\n优先取 restic 记录的本快照新增量，没有时取运行记录里的新增量（仅当这次运行只产生一个快照）。",
                     "type": "integer"
                 },
+                "chain,omitempty": {
+                    "description": "增量快照的链详情；非增量快照为空",
+                    "$ref": "#/definitions/snapshot.ChainInfo"
+                },
                 "id": {
                     "description": "完整快照 ID；ShortID 是前 8 位，面板显示用",
                     "type": "string"
@@ -6421,10 +6520,6 @@
                     "items": {
                         "type": "string"
                     }
-                },
-                "physical,omitempty": {
-                    "description": "PostgreSQL 物理备份快照的详情；非物理快照为空",
-                    "$ref": "#/definitions/snapshot.PhysicalInfo"
                 },
                 "reasons": {
                     "description": "被保留的原因，由任务的保留规则演算得出：last | daily | weekly | monthly | dependency；演算失败时为空",
@@ -6449,10 +6544,15 @@
             "type": "object",
             "properties": {
                 "backup_mode": {
+                    "description": "任务当前的备份方式：logical | incremental",
                     "type": "string"
                 },
                 "full_interval_days": {
                     "type": "integer"
+                },
+                "incremental_engine": {
+                    "description": "任务使用的增量引擎名；逻辑导出时为空",
+                    "type": "string"
                 },
                 "job_name": {
                     "type": "string"
@@ -6464,99 +6564,6 @@
                     }
                 },
                 "source_type": {
-                    "type": "string"
-                }
-            }
-        },
-        "snapshot.PhysicalChainNode": {
-            "type": "object",
-            "properties": {
-                "archive_size": {
-                    "description": "可下载归档大小（字节）；-1 表示未知",
-                    "type": "integer"
-                },
-                "filename": {
-                    "description": "服务端生成的唯一 .tar 下载文件名，与恢复步骤中文件名一致",
-                    "type": "string"
-                },
-                "id": {
-                    "type": "string"
-                },
-                "kind": {
-                    "type": "string"
-                },
-                "path": {
-                    "type": "string"
-                },
-                "restore_time": {
-                    "type": "integer"
-                },
-                "seq": {
-                    "type": "integer"
-                },
-                "short_id": {
-                    "type": "string"
-                },
-                "time": {
-                    "type": "integer"
-                }
-            }
-        },
-        "snapshot.PhysicalInfo": {
-            "type": "object",
-            "properties": {
-                "archive_size": {
-                    "description": "本节点可下载归档大小（字节）；-1 表示未知",
-                    "type": "integer"
-                },
-                "broken_reason": {
-                    "description": "不可恢复时缺失或异常的环节说明；可恢复时为空",
-                    "type": "string"
-                },
-                "chain": {
-                    "description": "恢复该时间点所需的有序快照节点（从全量到当前快照为止）；断链时仅包含现存片段",
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/snapshot.PhysicalChainNode"
-                    }
-                },
-                "chain_id": {
-                    "type": "string"
-                },
-                "filename": {
-                    "description": "本节点的服务端下载文件名（元数据损坏时回退为 \u003c任务名\u003e-physical-\u003c短ID\u003e.tar）",
-                    "type": "string"
-                },
-                "kind": {
-                    "description": "备份类型：full | inc；元数据损坏无法判定时为空",
-                    "type": "string"
-                },
-                "parent_id": {
-                    "type": "string"
-                },
-                "path": {
-                    "description": "本节点在快照内的归档路径（用于单节点下载/抢救）",
-                    "type": "string"
-                },
-                "pg_major": {
-                    "type": "integer"
-                },
-                "recoverable": {
-                    "description": "祖先链是否完整可恢复",
-                    "type": "boolean"
-                },
-                "restore_command": {
-                    "description": "可复制的物理恢复步骤与命令；不可恢复时为空",
-                    "type": "string"
-                },
-                "restore_time": {
-                    "description": "该备份对应的恢复时间点（Unix 秒），优先取 restic summary.backup_end，缺失时回退运行完成时间或快照时间",
-                    "type": "integer"
-                },
-                "seq": {
-                    "type": "integer"
-                },
-                "system_id": {
                     "type": "string"
                 }
             }

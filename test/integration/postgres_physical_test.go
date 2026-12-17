@@ -76,12 +76,12 @@ type pgPhysChainNode struct {
 }
 
 type pgPhysInfo struct {
+	Engine         string             `json:"engine"`
 	Kind           string             `json:"kind"`
 	ChainID        string             `json:"chain_id"`
 	Seq            int                `json:"seq"`
 	ParentID       string             `json:"parent_id"`
-	SystemID       string             `json:"system_id"`
-	PGMajor        int                `json:"pg_major"`
+	Identity       string             `json:"identity"`
 	RestoreTime    int64              `json:"restore_time"`
 	ArchiveSize    int64              `json:"archive_size"`
 	Path           string             `json:"path"`
@@ -100,7 +100,7 @@ type pgPhysSnapshotItem struct {
 	RunID      int64       `json:"run_id"`
 	BytesAdded int64       `json:"bytes_added"`
 	Reasons    []string    `json:"reasons"`
-	Physical   *pgPhysInfo `json:"physical,omitempty"`
+	Chain      *pgPhysInfo `json:"chain,omitempty"`
 }
 
 type pgPhysSnapshotList struct {
@@ -130,6 +130,7 @@ func (s *suite) verifyPGPhysicalTools(t *testing.T) {
 	c := pgConnect(t, hostPostgres, "postgres")
 	var serverMajor int
 	check(t, c.QueryRow(context.Background(), "SELECT current_setting('server_version_num')::int / 10000").Scan(&serverMajor), "读取 PG 主版本")
+	s.pgMajor = serverMajor
 	if serverMajor < 17 {
 		t.Fatalf("集成测试 PG 主版本为 %d，物理增量要求 >= 17", serverMajor)
 	}
@@ -177,7 +178,7 @@ func (s *suite) newPGPhysicalInput(t testing.TB, name string, repoID int64) pgPh
 	return pgPhysJobInput{
 		Name:       name,
 		SourceType: "postgres",
-		BackupMode: "physical",
+		BackupMode: "incremental",
 		ServerID:   s.target.ID,
 		ConnMode:   "ssh",
 		DBHost:     hostPostgres,
@@ -250,16 +251,17 @@ func (s *suite) testPGPhysicalChainRestore(t *testing.T) {
 
 	// 1. 全量备份 T0
 	_, snapFull := s.backupPGPhysicalOne(t, job.ID, "success")
-	if snapFull.Physical == nil || snapFull.Physical.Kind != "full" || snapFull.Physical.Seq != 1 || snapFull.Physical.ParentID != "" {
-		t.Fatalf("首次物理备份应为全量 seq=1，实际 %+v", snapFull.Physical)
+	if snapFull.Chain == nil || snapFull.Chain.Kind != "full" || snapFull.Chain.Seq != 1 || snapFull.Chain.ParentID != "" {
+		t.Fatalf("首次物理备份应为全量 seq=1，实际 %+v", snapFull.Chain)
 	}
-	if !snapFull.Physical.Recoverable || len(snapFull.Physical.Chain) != 1 || snapFull.Physical.PGMajor < 18 {
-		t.Fatalf("全量快照链状态异常：%+v", snapFull.Physical)
+	if !snapFull.Chain.Recoverable || len(snapFull.Chain.Chain) != 1 || snapFull.Chain.Engine != "pg-physical" ||
+		!strings.HasSuffix(snapFull.Chain.Identity, "/"+strconv.Itoa(s.pgMajor)) {
+		t.Fatalf("全量快照链状态异常：%+v", snapFull.Chain)
 	}
-	if strings.Contains(snapFull.Physical.RestoreCommand, "pg_combinebackup") {
-		t.Fatalf("全量节点恢复步骤不应包含 pg_combinebackup：\n%s", snapFull.Physical.RestoreCommand)
+	if strings.Contains(snapFull.Chain.RestoreCommand, "pg_combinebackup") {
+		t.Fatalf("全量节点恢复步骤不应包含 pg_combinebackup：\n%s", snapFull.Chain.RestoreCommand)
 	}
-	if strings.Contains(snapFull.Physical.RestoreCommand, env(t, "IT_PG_PASSWORD")) {
+	if strings.Contains(snapFull.Chain.RestoreCommand, env(t, "IT_PG_PASSWORD")) {
 		t.Fatal("恢复步骤中不得泄露数据库密码")
 	}
 	// 物理快照调用逻辑导出列表接口应返回明确错误
@@ -279,15 +281,15 @@ func (s *suite) testPGPhysicalChainRestore(t *testing.T) {
 	wantT1 := pgContent(t, hostPostgres)
 
 	_, snapInc1 := s.backupPGPhysicalOne(t, job.ID, "success")
-	if snapInc1.Physical == nil || snapInc1.Physical.Kind != "inc" || snapInc1.Physical.Seq != 2 ||
-		snapInc1.Physical.ParentID != snapFull.ID || snapInc1.Physical.ChainID != snapFull.Physical.ChainID {
-		t.Fatalf("第二次物理备份应为同链增量 seq=2，实际 %+v", snapInc1.Physical)
+	if snapInc1.Chain == nil || snapInc1.Chain.Kind != "inc" || snapInc1.Chain.Seq != 2 ||
+		snapInc1.Chain.ParentID != snapFull.ID || snapInc1.Chain.ChainID != snapFull.Chain.ChainID {
+		t.Fatalf("第二次物理备份应为同链增量 seq=2，实际 %+v", snapInc1.Chain)
 	}
-	if !snapInc1.Physical.Recoverable || len(snapInc1.Physical.Chain) != 2 {
-		t.Fatalf("增量 1 链应完整且含 2 个节点：%+v", snapInc1.Physical)
+	if !snapInc1.Chain.Recoverable || len(snapInc1.Chain.Chain) != 2 {
+		t.Fatalf("增量 1 链应完整且含 2 个节点：%+v", snapInc1.Chain)
 	}
-	if !strings.Contains(snapInc1.Physical.RestoreCommand, "pg_combinebackup") {
-		t.Fatalf("增量节点恢复步骤应包含 pg_combinebackup：\n%s", snapInc1.Physical.RestoreCommand)
+	if !strings.Contains(snapInc1.Chain.RestoreCommand, "pg_combinebackup") {
+		t.Fatalf("增量节点恢复步骤应包含 pg_combinebackup：\n%s", snapInc1.Chain.RestoreCommand)
 	}
 
 	// 3. 再次修改数据进入 T2，执行第 2 次增量
@@ -301,32 +303,32 @@ func (s *suite) testPGPhysicalChainRestore(t *testing.T) {
 	wantT2 := pgContent(t, hostPostgres)
 
 	_, snapInc2 := s.backupPGPhysicalOne(t, job.ID, "success")
-	if snapInc2.Physical == nil || snapInc2.Physical.Kind != "inc" || snapInc2.Physical.Seq != 3 ||
-		snapInc2.Physical.ParentID != snapInc1.ID || snapInc2.Physical.ChainID != snapFull.Physical.ChainID {
-		t.Fatalf("第三次物理备份应为同链增量 seq=3，实际 %+v", snapInc2.Physical)
+	if snapInc2.Chain == nil || snapInc2.Chain.Kind != "inc" || snapInc2.Chain.Seq != 3 ||
+		snapInc2.Chain.ParentID != snapInc1.ID || snapInc2.Chain.ChainID != snapFull.Chain.ChainID {
+		t.Fatalf("第三次物理备份应为同链增量 seq=3，实际 %+v", snapInc2.Chain)
 	}
-	if !snapInc2.Physical.Recoverable || len(snapInc2.Physical.Chain) != 3 {
-		t.Fatalf("增量 2 链应完整且含 3 个节点：%+v", snapInc2.Physical)
+	if !snapInc2.Chain.Recoverable || len(snapInc2.Chain.Chain) != 3 {
+		t.Fatalf("增量 2 链应完整且含 3 个节点：%+v", snapInc2.Chain)
 	}
 
 	// 4. 逐节点恢复并对比各时间点数据
 	// 4a. 全量节点 T0：无需 pg_combinebackup，直接解压启动临时 PG 18
 	t.Run("restore_full_standalone", func(t *testing.T) {
-		got := s.restorePhysicalChainAndRead(t, job.ID, snapFull.Physical.Chain)
+		got := s.restorePhysicalChainAndRead(t, job.ID, snapFull.Chain.Chain)
 		sameContent(t, wantT0, got, map[string]int{"rows:public.products": 400, "rows:public.physical_timeline": 1})
 		assertTimelineStages(t, got["rows:public.physical_timeline"], []string{"full"}, []string{"inc1", "inc2"})
 	})
 
 	// 4b. 增量 1 节点 T1：下载 [Full, Inc1] 并用 pg_combinebackup 合并，只包含到 T1 的数据（不含 T2）
 	t.Run("restore_inc1_point_in_time", func(t *testing.T) {
-		got := s.restorePhysicalChainAndRead(t, job.ID, snapInc1.Physical.Chain)
+		got := s.restorePhysicalChainAndRead(t, job.ID, snapInc1.Chain.Chain)
 		sameContent(t, wantT1, got, map[string]int{"rows:public.products": 401, "rows:public.physical_timeline": 2})
 		assertTimelineStages(t, got["rows:public.physical_timeline"], []string{"full", "inc1"}, []string{"inc2"})
 	})
 
 	// 4c. 增量 2 节点 T2：下载 [Full, Inc1, Inc2] 并用 pg_combinebackup 合并，包含到 T2 的全部数据
 	t.Run("restore_inc2_point_in_time", func(t *testing.T) {
-		got := s.restorePhysicalChainAndRead(t, job.ID, snapInc2.Physical.Chain)
+		got := s.restorePhysicalChainAndRead(t, job.ID, snapInc2.Chain.Chain)
 		sameContent(t, wantT2, got, map[string]int{"rows:public.products": 402, "rows:public.physical_timeline": 3})
 		assertTimelineStages(t, got["rows:public.physical_timeline"], []string{"full", "inc1", "inc2"}, nil)
 	})
@@ -458,9 +460,9 @@ func (s *suite) testPGPhysicalWALSummaryGap(t *testing.T) {
 	pgWaitWALSummaryReady(t, hostPostgres)
 
 	runGap, fullAfterGap := s.backupPGPhysicalOne(t, job.ID, "success")
-	if fullAfterGap.Physical == nil || fullAfterGap.Physical.Kind != "full" ||
-		fullAfterGap.Physical.Seq != 1 || fullAfterGap.Physical.ChainID == fullBeforeGap.Physical.ChainID {
-		t.Fatalf("WAL Summary 覆盖空洞时应自动开新链全量，实际 %+v", fullAfterGap.Physical)
+	if fullAfterGap.Chain == nil || fullAfterGap.Chain.Kind != "full" ||
+		fullAfterGap.Chain.Seq != 1 || fullAfterGap.Chain.ChainID == fullBeforeGap.Chain.ChainID {
+		t.Fatalf("WAL Summary 覆盖空洞时应自动开新链全量，实际 %+v", fullAfterGap.Chain)
 	}
 	if log := s.api.runLog(t, runGap.ID); !strings.Contains(log, "WAL Summary") {
 		t.Fatalf("WAL Summary 缺失降级日志应说明 WAL Summary 原因：\n%s", log)
@@ -468,8 +470,8 @@ func (s *suite) testPGPhysicalWALSummaryGap(t *testing.T) {
 
 	pgWaitWALSummaryReady(t, hostPostgres)
 	_, incRecovered := s.backupPGPhysicalOne(t, job.ID, "success")
-	if incRecovered.Physical == nil || incRecovered.Physical.Kind != "inc" || incRecovered.Physical.ParentID != fullAfterGap.ID {
-		t.Fatalf("自动全量重建新链后下一次应恢复增量，实际 %+v", incRecovered.Physical)
+	if incRecovered.Chain == nil || incRecovered.Chain.Kind != "inc" || incRecovered.Chain.ParentID != fullAfterGap.ID {
+		t.Fatalf("自动全量重建新链后下一次应恢复增量，实际 %+v", incRecovered.Chain)
 	}
 }
 

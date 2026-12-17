@@ -25,6 +25,7 @@ import (
 	"github.com/opskat/opsnap/internal/repository/admin_repo"
 	"github.com/opskat/opsnap/internal/repository/alert_repo"
 	"github.com/opskat/opsnap/internal/repository/apikey_repo"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 	"github.com/opskat/opsnap/internal/repository/credential_repo"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 	"github.com/opskat/opsnap/internal/repository/masterkey_repo"
@@ -127,6 +128,7 @@ func run(ctx context.Context, getenv func(string) string, configFile string) err
 	credential_repo.RegisterCredential(credential_repo.NewCredential())
 	repo_repo.RegisterRepo(repo_repo.NewRepo())
 	job_repo.RegisterJob(job_repo.NewJob())
+	backupstate_repo.RegisterBackupState(backupstate_repo.NewBackupState())
 	run_repo.RegisterRun(run_repo.NewRun())
 	alert_repo.RegisterAlert(alert_repo.NewAlert())
 	// 任务数用于服务器与存储位置的删除拒绝和列表计数

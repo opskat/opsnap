@@ -20,7 +20,7 @@ import {
   BACKUP_MODE_LABEL,
   COMPRESSION_LABEL,
   FULL_INTERVAL_ZERO_WARNING,
-  PHYSICAL_CLUSTER_HINT,
+  INCREMENTAL_CLUSTER_HINT,
   SCHEDULE_LABEL,
   SOURCES,
   WEEKDAYS,
@@ -30,13 +30,13 @@ import {
   fullIntervalDaysOf,
   hasDatabaseList,
   isFiles,
-  isPhysical,
+  isIncremental,
   sourceOf,
   type FieldErrors,
   type JobForm,
 } from "@/lib/jobs";
 import { REPO_TYPE_LABEL } from "@/lib/repos";
-import { PHYSICAL_RETENTION_NOTE, RETENTION_LABEL, type RetentionPreset } from "@/lib/retention";
+import { CHAIN_RETENTION_NOTE, RETENTION_LABEL, type RetentionPreset } from "@/lib/retention";
 import type { NextRuns } from "@/lib/use-next-runs";
 import { cn } from "@/lib/utils";
 import { DatabasePicker } from "./job-databases";
@@ -162,7 +162,7 @@ export function ConnectionCard({
   jobId,
 }: SectionProps & { servers: ServerItem[]; jobId: number }) {
   const files = isFiles(form.source_type);
-  const physical = isPhysical(form);
+  const incremental = isIncremental(form);
   const ssh = files || form.conn_mode === "ssh";
   const server = servers.find((s) => s.id === form.server_id);
   const serverErr = firstError(errs, "server_id");
@@ -260,7 +260,7 @@ export function ConnectionCard({
         )}
       </div>
 
-      {!files && hasDatabaseList(form.source_type) && !physical && (
+      {!files && hasDatabaseList(form.source_type) && !incremental && (
         <DatabasePicker
           form={form}
           jobId={jobId}
@@ -268,7 +268,7 @@ export function ConnectionCard({
           onChange={(patch) => set(patch)}
         />
       )}
-      {physical && <p className="mt-5 text-[13px] text-ink-3">{PHYSICAL_CLUSTER_HINT}</p>}
+      {incremental && <p className="mt-5 text-[13px] text-ink-3">{INCREMENTAL_CLUSTER_HINT}</p>}
       {!files && !hasDatabaseList(form.source_type) && (
         <p className="mt-5 text-[13px] text-ink-3">Redis 整个实例一起导出，不需要选库。</p>
       )}
@@ -474,9 +474,9 @@ export function ScheduleCard({
   const retErr = firstError(errs, "retention");
   const firstNext = next.times && next.times.length > 0 ? next.times[0] : null;
   // 物理增量：保留的祖先快照也占空间，全量间隔非 0 时补充说明
-  const physical = isPhysical(form);
+  const incremental = isIncremental(form);
   const fullInterval = fullIntervalDaysOf(form);
-  const retentionNote = physical && fullInterval != null && fullInterval > 0 ? PHYSICAL_RETENTION_NOTE : undefined;
+  const retentionNote = incremental && fullInterval != null && fullInterval > 0 ? CHAIN_RETENTION_NOTE : undefined;
   return (
     <Card title="计划">
       <div className="grid grid-cols-[48px_1fr] items-start gap-x-3 gap-y-5">
@@ -568,7 +568,7 @@ export function AdvancedCard({ form, set, errs }: SectionProps) {
   const [open, setOpen] = React.useState(false);
   const files = isFiles(form.source_type);
   // 物理增量才有的字段：全量间隔；附加参数只给逻辑导出用
-  const physical = isPhysical(form);
+  const incremental = isIncremental(form);
   const intervalErr = firstError(errs, "advanced.full_interval_days");
   const timeoutErr = firstError(errs, "advanced.timeout_sec");
   const bwErr = firstError(errs, "advanced.bandwidth_kbps");
@@ -579,7 +579,7 @@ export function AdvancedCard({ form, set, errs }: SectionProps) {
   const timeouts = TIMEOUTS.includes(form.timeout_sec)
     ? TIMEOUTS
     : [...TIMEOUTS, form.timeout_sec].sort((a, b) => a - b);
-  const intervalIsZero = physical && fullIntervalDaysOf(form) === 0;
+  const intervalIsZero = incremental && fullIntervalDaysOf(form) === 0;
   return (
     <Sheet>
       <button
@@ -596,7 +596,7 @@ export function AdvancedCard({ form, set, errs }: SectionProps) {
       </button>
       {expanded && (
         <div className="grid gap-4 border-t border-line px-5 py-5 sm:grid-cols-3">
-          {physical && (
+          {incremental && (
             <Field
               label="全量间隔（天）"
               htmlFor="job-full-interval"
@@ -659,7 +659,7 @@ export function AdvancedCard({ form, set, errs }: SectionProps) {
               </SelectContent>
             </Select>
           </Field>
-          {!physical && (
+          {!incremental && (
             <Field label={files ? "rsync 附加参数" : "导出附加参数"} error={argsErr} className="sm:col-span-3">
               <Input
                 value={form.extra_args}

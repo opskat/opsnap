@@ -16,10 +16,10 @@ const (
 	SourceFiles    = "files"
 )
 
-// PostgreSQL 备份方式
+// 备份方式
 const (
-	BackupModeLogical  = "logical"  // 逻辑导出（默认）
-	BackupModePhysical = "physical" // 物理增量（整集群）
+	BackupModeLogical     = "logical"     // 逻辑导出（默认）
+	BackupModeIncremental = "incremental" // 增量备份（整集群；由该数据源的增量引擎执行，目前只有 PostgreSQL）
 )
 
 // 连接方式

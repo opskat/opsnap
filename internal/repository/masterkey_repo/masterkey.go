@@ -137,16 +137,16 @@ func (r *masterKeyRepo) Rekey(ctx context.Context, fn func(string) (string, erro
 			}
 		}
 
-		// PostgreSQL 物理备份的本地清单也使用主密钥加密，轮换时一并重加密
-		var manifests []*job_entity.JobPGManifest
-		if err := tx.Find(&manifests).Error; err != nil {
+		// 增量引擎状态（如 PostgreSQL 的 backup_manifest）也使用主密钥加密，轮换时一并重加密
+		var states []*job_entity.JobBackupState
+		if err := tx.Find(&states).Error; err != nil {
 			return err
 		}
-		for _, mf := range manifests {
-			if err := conv(&mf.ManifestEnc); err != nil {
+		for _, st := range states {
+			if err := conv(&st.StateEnc); err != nil {
 				return err
 			}
-			if err := tx.Model(mf).Select("manifest_enc").Updates(mf).Error; err != nil {
+			if err := tx.Model(st).Select("state_enc").Updates(st).Error; err != nil {
 				return err
 			}
 		}

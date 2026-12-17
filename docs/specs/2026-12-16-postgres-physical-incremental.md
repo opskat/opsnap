@@ -2,7 +2,7 @@
 
 > Status: Approved
 > Owner: opsnap 维护者
-> Last updated: 2026-12-16
+> Last updated: 2026-12-17
 
 **Objective:** 为 PostgreSQL 任务增加可选的物理增量备份方式：首次做全量基础备份，之后按全量间隔做全量或增量，每次成功运行仍写入同一个 restic 加密仓库；可以把任意一次成功备份恢复为一个时间点，并保证保留规则不会破坏增量依赖的祖先链。
 
@@ -196,6 +196,17 @@
 - superdog 服务端前置配置（`summarize_wal`、复制权限与 pg_hba、无自定义表空间、`wal_keep_size`）、切换任务后的首次全量与增量
 - 用真实链在独立临时 PostgreSQL 18 实例上的 `pg_combinebackup` 恢复与数据校验
 - 真实恢复密钥在另一台机器上通过 restic 独立取出物理快照并按恢复包步骤恢复（可用测试环境代替 superdog 数据）
+
+## 实现修订：引擎无关的增量框架（2026-12-17）
+
+实现落地后做了一次行为不变的重构，把「增量备份链」从 PostgreSQL 物理备份里抽成通用框架，使将来的其他增量引擎（例如 MySQL 的 xtrabackup）只需实现引擎接口、不必改运行流程、保留规则与快照服务。用户可见行为与上文一致，以下实现细节以此处为准：
+
+- **术语**：数据表的 `backup_mode` 取值由 `physical` 改为 `incremental`（API、前端、迁移默认值同步）；「物理增量」仍是 PostgreSQL 这个引擎在界面上的叫法。数据源与引擎的映射登记在 `job_entity`（`postgres → pg-physical`），`IsIncremental()` / `IncrementalEngine()` 取代原来的 `IsPhysical()`。
+- **链模型 `internal/pkg/chain`**：引擎无关的 `Node{Engine, Kind, ChainID, Seq, ParentID, Identity}`；快照标签前缀去掉 `pg-`，改为 `mode:<engine>`、`kind:`、`chain:`、`seq:`、`parent:`、`identity:`。PG 的 `identity` 为 `<system_identifier>/<主版本>`。保留规则（`internal/pkg/retention`）与快照服务只依赖 `chain`，不再导入 `pgphysical`。
+- **本地状态表**：`job_pg_manifests` 改为通用的 `job_backup_states(job_id, engine, run_id, state_enc, createtime, updatetime)`，一任务一行；引擎把链节点、快照 ID 与引擎私有内容（PG 为 `backup_manifest`）打包成引擎自定义 JSON 后加密压缩保存。覆盖时机不变（整次运行通过所有可回滚步骤后才保存），只是不再需要「暂存/提交」两态——未保存就是未提交。主密钥轮换的重加密、删除任务的级联清理都只处理这一张表。
+- **运行引擎**：`run_svc` 只认识 `IncrementalEngine` 接口（预检、选链、建命令、抽取状态、失败归类、状态编解码）；PG 实现整体在 `engine_pgphysical.go`。连接测试同样按数据源登记前置检查（`preflight_pgphysical.go`），恢复步骤按引擎登记（`restore_pgphysical.go`）。
+- **快照 API**：`physical` 字段改名为 `chain`，`system_id` + `pg_major` 合并为 `identity`，新增 `engine`；`SnapshotList` 新增 `incremental_engine`。快照列表响应里的 `backup_mode` 为 `incremental`。元数据损坏时的兜底下载文件名改为 `<任务名>-archive-<短ID>.tar`。
+- **状态损坏的处理**：本地状态解密或解析失败不是运行错误，而是「没有可用的上一次状态」→ 降级为全量（与清单丢失一致）；仓库里的快照链才是事实来源。
 
 ## Open questions
 

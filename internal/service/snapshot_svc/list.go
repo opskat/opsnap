@@ -16,9 +16,9 @@ import (
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 	"github.com/opskat/opsnap/internal/model/entity/run_entity"
 	"github.com/opskat/opsnap/internal/model/entity/setting_entity"
+	"github.com/opskat/opsnap/internal/pkg/chain"
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/code"
-	"github.com/opskat/opsnap/internal/pkg/pgphysical"
 	"github.com/opskat/opsnap/internal/pkg/retention"
 	"github.com/opskat/opsnap/internal/repository/run_repo"
 	"github.com/opskat/opsnap/internal/repository/setting_repo"
@@ -120,8 +120,8 @@ func (s *snapshotSvc) listSnapshots(ctx context.Context, a *access) ([]*resticSn
 	}
 	seqOf := make(map[string]int, len(list))
 	for _, sn := range list {
-		if meta, isPhys, _ := pgphysical.ParseTags(sn.Tags); isPhys {
-			seqOf[sn.ID] = meta.Seq
+		if node, isChain, _ := chain.ParseTags(sn.Tags); isChain {
+			seqOf[sn.ID] = node.Seq
 		}
 	}
 	slices.SortStableFunc(list, func(x, y *resticSnapshot) int {
@@ -201,8 +201,8 @@ func (s *snapshotSvc) list(ctx context.Context, jobID int64) (*snapshot.ListResp
 
 	validList := make([]*resticSnapshot, 0, len(list))
 	snapByID := make(map[string]*resticSnapshot, len(list))
-	allPhysMeta := make(map[string]pgphysical.Meta)
-	validPhysNodes := make(map[string]pgphysical.Meta)
+	allChainNodes := make(map[string]chain.Node)
+	validChainNodes := make(map[string]chain.Node)
 	invalidRunReason := make(map[string]string)
 	for _, sn := range list {
 		snapByID[sn.ID] = sn
@@ -221,10 +221,10 @@ func (s *snapshotSvc) list(ctx context.Context, jobID int64) (*snapshot.ListResp
 		default:
 			validList = append(validList, sn)
 		}
-		if meta, isPhys, _ := pgphysical.ParseTags(sn.Tags); isPhys {
-			allPhysMeta[sn.ID] = meta
+		if node, isChain, _ := chain.ParseTags(sn.Tags); isChain {
+			allChainNodes[sn.ID] = node
 			if !invalid {
-				validPhysNodes[sn.ID] = meta
+				validChainNodes[sn.ID] = node
 			}
 		}
 	}
@@ -235,11 +235,12 @@ func (s *snapshotSvc) list(ctx context.Context, jobID int64) (*snapshot.ListResp
 		backupMode = job_entity.BackupModeLogical
 	}
 	resp := &snapshot.ListResponse{
-		JobName:          a.job.Name,
-		SourceType:       a.job.SourceType,
-		BackupMode:       backupMode,
-		FullIntervalDays: a.job.FullIntervalDays,
-		Snapshots:        make([]*snapshot.Item, 0, len(list)),
+		JobName:           a.job.Name,
+		SourceType:        a.job.SourceType,
+		BackupMode:        backupMode,
+		IncrementalEngine: a.job.IncrementalEngine(),
+		FullIntervalDays:  a.job.FullIntervalDays,
+		Snapshots:         make([]*snapshot.Item, 0, len(list)),
 	}
 	for _, sn := range list {
 		run := runByID[sn.runID()]
@@ -259,11 +260,11 @@ func (s *snapshotSvc) list(ctx context.Context, jobID int64) (*snapshot.ListResp
 		} else if run != nil && len(run.SnapshotIDs) == 1 {
 			it.BytesAdded = run.BytesAdded
 		}
-		if meta, isPhys := allPhysMeta[sn.ID]; isPhys {
+		if node, isChain := allChainNodes[sn.ID]; isChain {
 			if reason := invalidRunReason[sn.ID]; reason != "" {
-				it.Physical = buildInvalidRunPhysicalInfo(a.job.Name, sn, meta, run, reason)
+				it.Chain = buildInvalidRunChainInfo(a.job.Name, sn, node, run, reason)
 			} else {
-				it.Physical = buildPhysicalInfo(a.job.Name, sn, meta, snapByID, validPhysNodes, invalidRunReason, runByID)
+				it.Chain = buildChainInfo(a.job.Name, sn, node, snapByID, validChainNodes, invalidRunReason, runByID)
 			}
 		}
 		resp.Snapshots = append(resp.Snapshots, it)
@@ -271,62 +272,49 @@ func (s *snapshotSvc) list(ctx context.Context, jobID int64) (*snapshot.ListResp
 	return resp, nil
 }
 
-// buildInvalidRunPhysicalInfo 为失败或运行中的物理残余快照构建不可恢复信息（不生成恢复步骤）。
-func buildInvalidRunPhysicalInfo(
-	jobName string,
-	sn *resticSnapshot,
-	meta pgphysical.Meta,
-	run *run_entity.Run,
-	reason string,
-) *snapshot.PhysicalInfo {
+// buildInvalidRunChainInfo 为失败或运行中的增量残余快照构建不可恢复信息（不生成恢复步骤）。
+func buildInvalidRunChainInfo(jobName string, sn *resticSnapshot, node chain.Node, run *run_entity.Run, reason string) *snapshot.ChainInfo {
 	restoreTime := sn.restoreUnix(run)
 	archiveSize := sn.archiveSize(run)
-	archivePath := physicalArchivePath(sn)
-	filename := physicalFilename(jobName, sn, meta)
-	return &snapshot.PhysicalInfo{
-		Kind:         meta.Kind,
-		ChainID:      meta.ChainID,
-		Seq:          meta.Seq,
-		ParentID:     meta.ParentID,
-		SystemID:     meta.SystemID,
-		PGMajor:      meta.PGMajor,
+	archivePath := archivePathOf(sn, node.Engine)
+	filename := archiveFilename(jobName, sn, node)
+	return &snapshot.ChainInfo{
+		Engine:       node.Engine,
+		Kind:         node.Kind,
+		ChainID:      node.ChainID,
+		Seq:          node.Seq,
+		ParentID:     node.ParentID,
+		Identity:     node.Identity,
 		RestoreTime:  restoreTime,
 		ArchiveSize:  archiveSize,
 		Path:         archivePath,
 		Filename:     filename,
 		Recoverable:  false,
 		BrokenReason: reason,
-		Chain: []*snapshot.PhysicalChainNode{{
-			ID:          sn.ID,
-			ShortID:     sn.short(),
-			Kind:        meta.Kind,
-			Seq:         meta.Seq,
-			Time:        sn.unix(),
-			RestoreTime: restoreTime,
-			ArchiveSize: archiveSize,
-			Path:        archivePath,
-			Filename:    filename,
+		Chain: []*snapshot.ChainNode{{
+			ID: sn.ID, ShortID: sn.short(), Kind: node.Kind, Seq: node.Seq, Time: sn.unix(),
+			RestoreTime: restoreTime, ArchiveSize: archiveSize, Path: archivePath, Filename: filename,
 		}},
 	}
 }
 
-// buildPhysicalInfo 为单个有效物理快照构建链元数据、可恢复状态、有序祖先链与恢复命令。
-func buildPhysicalInfo(
+// buildChainInfo 为单个有效增量快照构建链元数据、可恢复状态、有序祖先链与恢复命令。
+func buildChainInfo(
 	jobName string,
 	sn *resticSnapshot,
-	meta pgphysical.Meta,
+	node chain.Node,
 	snapByID map[string]*resticSnapshot,
-	physNodes map[string]pgphysical.Meta,
+	chainNodes map[string]chain.Node,
 	invalidRunReason map[string]string,
 	runByID map[int64]*run_entity.Run,
-) *snapshot.PhysicalInfo {
-	res := pgphysical.ResolveChain(sn.ID, physNodes)
-	chain := make([]*snapshot.PhysicalChainNode, 0, len(res.Order))
+) *snapshot.ChainInfo {
+	res := chain.Resolve(sn.ID, chainNodes)
+	nodes := make([]*snapshot.ChainNode, 0, len(res.Order))
 	for _, id := range res.Order {
 		nodeSnap := snapByID[id]
-		nodeMeta := physNodes[id]
+		nodeMeta := chainNodes[id]
 		nodeRun := runByID[nodeSnap.runID()]
-		chain = append(chain, &snapshot.PhysicalChainNode{
+		nodes = append(nodes, &snapshot.ChainNode{
 			ID:          nodeSnap.ID,
 			ShortID:     nodeSnap.short(),
 			Kind:        nodeMeta.Kind,
@@ -334,28 +322,28 @@ func buildPhysicalInfo(
 			Time:        nodeSnap.unix(),
 			RestoreTime: nodeSnap.restoreUnix(nodeRun),
 			ArchiveSize: nodeSnap.archiveSize(nodeRun),
-			Path:        physicalArchivePath(nodeSnap),
-			Filename:    physicalFilename(jobName, nodeSnap, nodeMeta),
+			Path:        archivePathOf(nodeSnap, nodeMeta.Engine),
+			Filename:    archiveFilename(jobName, nodeSnap, nodeMeta),
 		})
 	}
 
 	run := runByID[sn.runID()]
-	info := &snapshot.PhysicalInfo{
-		Kind:        meta.Kind,
-		ChainID:     meta.ChainID,
-		Seq:         meta.Seq,
-		ParentID:    meta.ParentID,
-		SystemID:    meta.SystemID,
-		PGMajor:     meta.PGMajor,
+	info := &snapshot.ChainInfo{
+		Engine:      node.Engine,
+		Kind:        node.Kind,
+		ChainID:     node.ChainID,
+		Seq:         node.Seq,
+		ParentID:    node.ParentID,
+		Identity:    node.Identity,
 		RestoreTime: sn.restoreUnix(run),
 		ArchiveSize: sn.archiveSize(run),
-		Path:        physicalArchivePath(sn),
-		Filename:    physicalFilename(jobName, sn, meta),
+		Path:        archivePathOf(sn, node.Engine),
+		Filename:    archiveFilename(jobName, sn, node),
 		Recoverable: res.Complete,
-		Chain:       chain,
+		Chain:       nodes,
 	}
 	if res.Complete {
-		info.RestoreCommand = physicalRestoreCommand(meta.PGMajor, chain)
+		info.RestoreCommand = restoreCommandForChain(node.Engine, nodes)
 		return info
 	}
 	if res.MissingID != "" {
@@ -364,14 +352,14 @@ func buildPhysicalInfo(
 			return info
 		}
 		if _, exists := snapByID[res.MissingID]; exists {
-			info.BrokenReason = fmt.Sprintf("父快照 %s 不是物理备份快照", res.MissingID)
+			info.BrokenReason = fmt.Sprintf("父快照 %s 不是增量快照", res.MissingID)
 			return info
 		}
 	}
 	if res.Err != nil {
 		info.BrokenReason = res.Err.Error()
 	} else {
-		info.BrokenReason = "物理备份链不完整，无法恢复"
+		info.BrokenReason = "增量备份链不完整，无法恢复"
 	}
 	return info
 }

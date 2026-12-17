@@ -13,13 +13,13 @@ import {
   addedPercent,
   chainLabel,
   fmtSnapshotTime,
-  isPhysicalSnapshot,
+  isChainSnapshot,
   noFullIntervalWarning,
-  physicalKindLabel,
+  chainKindLabel,
 } from "@/lib/snapshots";
 import { useLoad } from "@/lib/use-load";
 import { cn } from "@/lib/utils";
-import { ExportsPanel, FilesPanel, PhysicalPanel } from "./snapshot-panels";
+import { ExportsPanel, FilesPanel, ChainPanel } from "./snapshot-panels";
 import { LoadError } from "./settings";
 
 export function SnapshotsPage() {
@@ -112,8 +112,8 @@ function SnapshotBrowser({ job, picker }: { job: JobItem; picker: React.ReactNod
     body = (
       <div className="grid gap-6 lg:grid-cols-[340px_1fr]">
         <SnapshotList snapshots={snapshots} selectedId={snap.id} onSelect={setSelectedId} />
-        {isPhysicalSnapshot(snap) ? (
-          <PhysicalPanel key={snap.id} jobId={job.id} snapshot={snap} />
+        {isChainSnapshot(snap) ? (
+          <ChainPanel key={snap.id} jobId={job.id} snapshot={snap} />
         ) : isFiles(job.source_type) ? (
           <FilesPanel key={snap.id} jobId={job.id} snapshot={snap} />
         ) : (
@@ -201,20 +201,20 @@ function SnapshotList({
                     ))}
                   </span>
                 </div>
-                {isPhysicalSnapshot(s) && (
+                {isChainSnapshot(s) && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
                     <span
                       className={cn(
                         "rounded px-1.5 py-0.5 font-medium",
-                        s.physical.kind === "full" ? "bg-brand-wash text-brand" : "bg-sunken text-ink-2"
+                        s.chain.kind === "full" ? "bg-brand-wash text-brand" : "bg-sunken text-ink-2"
                       )}
                     >
-                      {physicalKindLabel(s.physical)}
+                      {chainKindLabel(s.chain)}
                     </span>
-                    <span className="min-w-0 truncate text-ink-3" title={`链 ${s.physical.chain_id}`}>
-                      {chainLabel(s.physical)}
+                    <span className="min-w-0 truncate text-ink-3" title={`链 ${s.chain.chain_id}`}>
+                      {chainLabel(s.chain)}
                     </span>
-                    {!s.physical.recoverable && (
+                    {!s.chain.recoverable && (
                       <span className="rounded bg-fail-wash px-1.5 py-0.5 text-fail">不可恢复</span>
                     )}
                   </div>

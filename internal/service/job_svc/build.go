@@ -71,7 +71,7 @@ func (s *jobSvc) assemble(_ context.Context, old *job_entity.Job, in *jobapi.Job
 			j.DBPort = job_entity.DefaultPort(j.SourceType)
 		}
 		j.DBUser = strings.TrimSpace(in.DBUser)
-		if j.IsPhysical() {
+		if j.IsIncremental() {
 			// 物理模式备份整集群、不使用库列表和逻辑导出附加参数；保存时保留原有配置，切回逻辑模式时可继续沿用
 			if old != nil && old.SourceType == job_entity.SourcePostgres {
 				j.AllDatabases = old.AllDatabases

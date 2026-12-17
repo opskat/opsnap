@@ -26,11 +26,17 @@ const (
 	SourceFiles    = "files"
 )
 
-// PostgreSQL 备份方式
+// 备份方式
 const (
-	BackupModeLogical  = "logical"  // 逻辑导出（默认）
-	BackupModePhysical = "physical" // 物理增量（整集群）
+	BackupModeLogical     = "logical"     // 逻辑导出（默认）
+	BackupModeIncremental = "incremental" // 增量备份（整集群，由该数据源的增量引擎执行）
 )
+
+// incrementalEngines 每种数据源可用的增量引擎；任务选了 incremental 备份方式时按数据源在这里查引擎，
+// 没有登记的数据源不支持增量。引擎名同时写在快照标签 mode:<engine> 上（见 internal/pkg/chain）。
+var incrementalEngines = map[string]string{
+	SourcePostgres: "pg-physical",
+}
 
 // 连接方式
 const (
@@ -54,9 +60,9 @@ const (
 	MaxTimeoutSec = 7 * 24 * 60 * 60
 	// DefaultMongoAuthDB MongoDB 认证库的默认值
 	DefaultMongoAuthDB = "admin"
-	// DefaultFullIntervalDays PostgreSQL 物理备份默认全量间隔（天）
+	// DefaultFullIntervalDays 增量备份默认全量间隔（天）
 	DefaultFullIntervalDays = 7
-	// MaxFullIntervalDays PostgreSQL 物理备份全量间隔上限（天）
+	// MaxFullIntervalDays 增量备份全量间隔上限（天）
 	MaxFullIntervalDays = 365
 
 	maxNameLen  = 64
@@ -70,7 +76,7 @@ type Job struct {
 	ID         int64  `gorm:"column:id;primaryKey;autoIncrement"`
 	Name       string `gorm:"column:name;not null"`
 	SourceType string `gorm:"column:source_type;not null"`
-	// BackupMode PostgreSQL 备份方式：logical（默认）或 physical
+	// BackupMode 备份方式：logical（默认）或 incremental
 	BackupMode string `gorm:"column:backup_mode;not null"`
 
 	// ServerID 经 SSH 连接数据库或备份文件时使用的服务器
@@ -139,9 +145,17 @@ func IsFiles(t string) bool {
 	return t == SourceFiles
 }
 
-// IsPhysical 是否是 PostgreSQL 物理增量备份任务
-func (j *Job) IsPhysical() bool {
-	return j != nil && j.SourceType == SourcePostgres && j.BackupMode == BackupModePhysical
+// IsIncremental 是否是增量备份任务
+func (j *Job) IsIncremental() bool {
+	return j != nil && j.BackupMode == BackupModeIncremental && j.IncrementalEngine() != ""
+}
+
+// IncrementalEngine 返回任务使用的增量引擎名（例如 pg-physical）；不是增量任务或该数据源没有引擎时为空
+func (j *Job) IncrementalEngine() string {
+	if j == nil || j.BackupMode != BackupModeIncremental {
+		return ""
+	}
+	return incrementalEngines[j.SourceType]
 }
 
 // HasDatabaseList 数据源是否有可勾选的库列表（Redis 整个实例导出）
@@ -302,7 +316,7 @@ func (j *Job) validateDatabase(add func(field, msg string)) {
 	if strings.ContainsAny(j.DBUser, "\r\n") {
 		add("db_user", "数据库用户不能含换行")
 	}
-	if HasDatabaseList(j.SourceType) && !j.IsPhysical() {
+	if HasDatabaseList(j.SourceType) && !j.IsIncremental() {
 		if j.AllDatabases {
 			if len(j.Databases) > 0 {
 				add("databases", "选了「全部，含以后新建」就不要再勾选具体的库")
@@ -371,12 +385,12 @@ func (j *Job) validateFiles(add func(field, msg string)) {
 func (j *Job) validateBackupMode(add func(field, msg string)) {
 	switch j.BackupMode {
 	case "", BackupModeLogical:
-	case BackupModePhysical:
-		if j.SourceType != SourcePostgres {
-			add("backup_mode", "只有 PostgreSQL 任务支持物理增量备份")
+	case BackupModeIncremental:
+		if _, ok := incrementalEngines[j.SourceType]; !ok {
+			add("backup_mode", "这种数据源不支持增量备份")
 		}
 	default:
-		add("backup_mode", "备份方式须是 logical 或 physical")
+		add("backup_mode", "备份方式须是 logical 或 incremental")
 	}
 }
 
@@ -395,7 +409,7 @@ func (j *Job) validateAdvanced(add func(field, msg string)) {
 	if j.FullIntervalDays < 0 || j.FullIntervalDays > MaxFullIntervalDays {
 		add("advanced.full_interval_days", "全量间隔须在 0 到 365 天之间")
 	}
-	if !j.IsPhysical() {
+	if !j.IsIncremental() {
 		if len(j.ExtraArgs) > maxExtraLen {
 			add("advanced.extra_args", fmt.Sprintf("附加参数最多 %d 个", maxExtraLen))
 		}

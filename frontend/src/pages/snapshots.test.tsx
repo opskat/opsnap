@@ -10,8 +10,8 @@ import {
   type JobItem,
   type SnapshotEntry,
   type SnapshotItem,
-  type SnapshotPhysical,
-  type SnapshotPhysicalNode,
+  type SnapshotChain,
+  type SnapshotChainNode,
 } from "@/lib/api";
 
 const NOW = PINNED_NOW_SEC;
@@ -258,7 +258,7 @@ describe("快照页：物理快照", () => {
     "  ./pg-restore/step-1 ./pg-restore/step-2 ./pg-restore/step-3",
   ].join("\n");
 
-  function node(over: Partial<SnapshotPhysicalNode> = {}): SnapshotPhysicalNode {
+  function node(over: Partial<SnapshotChainNode> = {}): SnapshotChainNode {
     return {
       id: FULL_ID,
       short_id: "ffffffff",
@@ -273,14 +273,14 @@ describe("快照页：物理快照", () => {
     };
   }
 
-  function info(over: Partial<SnapshotPhysical> = {}): SnapshotPhysical {
+  function info(over: Partial<SnapshotChain> = {}): SnapshotChain {
     return {
       kind: "inc",
       chain_id: "chain-a",
       seq: 2,
       parent_id: "f".repeat(64),
-      system_id: "7000000000000000000",
-      pg_major: 18,
+      engine: "pg-physical",
+      identity: "7000000000000000000/18",
       restore_time: NOW - 7200,
       archive_size: 5 * 1024 ** 3,
       path: "/postgres/physical.tar",
@@ -293,7 +293,7 @@ describe("快照页：物理快照", () => {
     };
   }
 
-  function chainNodes(): SnapshotPhysicalNode[] {
+  function chainNodes(): SnapshotChainNode[] {
     return [
       node(),
       node({
@@ -319,7 +319,7 @@ describe("快照页：物理快照", () => {
     ];
   }
 
-  function physicalSnapshots(): SnapshotItem[] {
+  function chainSnapshots(): SnapshotItem[] {
     const [full, inc1, inc2] = chainNodes();
     return [
       snap({
@@ -329,7 +329,7 @@ describe("快照页：物理快照", () => {
         paths: ["/postgres/physical.tar"],
         bytes_added: 5 * 1024 ** 3,
         reasons: ["last"],
-        physical: info({ kind: "inc", seq: 3, filename: inc2File, chain: [full, inc1, inc2] }),
+        chain: info({ kind: "inc", seq: 3, filename: inc2File, chain: [full, inc1, inc2] }),
       }),
       snap({
         id: INC1_ID,
@@ -338,7 +338,7 @@ describe("快照页：物理快照", () => {
         paths: ["/postgres/physical.tar"],
         bytes_added: 20 * 1024 ** 3,
         reasons: ["dependency"],
-        physical: info({ kind: "inc", seq: 2, chain: [full, inc1] }),
+        chain: info({ kind: "inc", seq: 2, chain: [full, inc1] }),
       }),
       snap({
         id: FULL_ID,
@@ -347,7 +347,7 @@ describe("快照页：物理快照", () => {
         paths: ["/postgres/physical.tar"],
         bytes_added: 100 * 1024 ** 3,
         reasons: ["weekly"],
-        physical: info({ kind: "full", seq: 1, chain: [full], restore_command: FULL_RESTORE }),
+        chain: info({ kind: "full", seq: 1, chain: [full], restore_command: FULL_RESTORE }),
       }),
     ];
   }
@@ -359,14 +359,14 @@ describe("快照页：物理快照", () => {
       source_type: "postgres",
       paths: null,
       databases: ["order"],
-      backup_mode: "physical",
+      backup_mode: "incremental",
       advanced: { ...job().advanced, full_interval_days: 7 },
       ...over,
     });
   }
 
-  function physicalRoutes(
-    snapshots: SnapshotItem[] = physicalSnapshots(),
+  function chainRoutes(
+    snapshots: SnapshotItem[] = chainSnapshots(),
     fullIntervalDays = 0
   ): Record<string, ReturnType<typeof ok>> {
     return {
@@ -374,7 +374,7 @@ describe("快照页：物理快照", () => {
       [`GET /jobs/${PG_JOB_ID}/snapshots`]: ok({
         job_name: "订单库",
         source_type: "postgres",
-        backup_mode: "physical",
+        backup_mode: "incremental",
         full_interval_days: fullIntervalDays,
         snapshots,
       }),
@@ -383,7 +383,7 @@ describe("快照页：物理快照", () => {
 
   it("按单个快照自身的标签显示类型、链位置与依赖原因，右侧给出恢复点、有序链和逐节点下载", async () => {
     const api = mockApi({
-      ...physicalRoutes(),
+      ...chainRoutes(),
       [`GET /jobs/${PG_JOB_ID}/snapshots/${FULL_ID}/download/check`]: ok({}),
     });
     const { hrefs } = lastDownloadHref();
@@ -419,7 +419,7 @@ describe("快照页：物理快照", () => {
   });
 
   it("选中全量且没有祖先时不给出 pg_combinebackup 合并步骤", async () => {
-    mockApi(physicalRoutes(physicalSnapshots().slice(2)));
+    mockApi(chainRoutes(chainSnapshots().slice(2)));
     renderPage(<SnapshotsPage />, { path: "/snapshots", at: `/snapshots?job=${PG_JOB_ID}` });
     expect(await screen.findByText("恢复时间点")).toBeInTheDocument();
     expect(screen.getByText(/tar -xf '订单库-full-1-ffffffff\.tar' -C \.\/pg-restore\/data/)).toBeInTheDocument();
@@ -435,7 +435,7 @@ describe("快照页：物理快照", () => {
       paths: ["/postgres/physical.tar"],
       bytes_added: 5 * 1024 ** 3,
       reasons: ["last"],
-      physical: info({
+      chain: info({
         kind: "inc",
         seq: 3,
         chain: [inc1],
@@ -445,7 +445,7 @@ describe("快照页：物理快照", () => {
       }),
     });
     const api = mockApi({
-      ...physicalRoutes([broken]),
+      ...chainRoutes([broken]),
       [`GET /jobs/${PG_JOB_ID}/snapshots/${INC1_ID}/download/check`]: ok({}),
     });
     const { hrefs } = lastDownloadHref();
@@ -462,7 +462,7 @@ describe("快照页：物理快照", () => {
   });
 
   it("全量间隔为 0 时持续显示不自动做全量的警告", async () => {
-    mockApi(physicalRoutes());
+    mockApi(chainRoutes());
     renderPage(<SnapshotsPage />, { path: "/snapshots", at: `/snapshots?job=${PG_JOB_ID}` });
     const warning = await screen.findByText(/不自动做全量/);
     expect(warning).toHaveTextContent("保留规则无法清理");
@@ -476,7 +476,7 @@ describe("快照页：物理快照", () => {
     const logicalId = "9".repeat(64);
     const logical = snap({ id: logicalId, short_id: "99999999", time: NOW - 1200, paths: ["/pg/order.dump"] });
     const api = mockApi({
-      ...physicalRoutes([...physicalSnapshots(), logical]),
+      ...chainRoutes([...chainSnapshots(), logical]),
       [`GET /jobs/${PG_JOB_ID}/snapshots/${logicalId}/exports`]: ok({
         files: [
           {

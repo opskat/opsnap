@@ -21,8 +21,8 @@ type ListRequest struct {
 	ID       int64 `uri:"id" binding:"required"`
 }
 
-// PhysicalChainNode 物理恢复链上的单个节点，按全量到目标增量顺序排列。
-type PhysicalChainNode struct {
+// ChainNode 增量恢复链上的单个节点，按全量到目标增量顺序排列；与具体引擎无关。
+type ChainNode struct {
 	ID          string `json:"id"`
 	ShortID     string `json:"short_id"`
 	Kind        string `json:"kind"`
@@ -36,30 +36,33 @@ type PhysicalChainNode struct {
 	Filename string `json:"filename"`
 }
 
-// PhysicalInfo PostgreSQL 物理备份快照的链信息、恢复点、可恢复状态与恢复步骤。
-type PhysicalInfo struct {
+// ChainInfo 增量快照的链信息、恢复点、可恢复状态与恢复步骤；字段与引擎无关，
+// 引擎私有的信息（如 PostgreSQL 主版本）只体现在 Engine 与 RestoreCommand 文本里。
+type ChainInfo struct {
+	// Engine 增量引擎名，例如 pg-physical
+	Engine string `json:"engine"`
 	// Kind 备份类型：full | inc；元数据损坏无法判定时为空
 	Kind     string `json:"kind"`
 	ChainID  string `json:"chain_id"`
 	Seq      int    `json:"seq"`
 	ParentID string `json:"parent_id"`
-	SystemID string `json:"system_id"`
-	PGMajor  int    `json:"pg_major"`
+	// Identity 引擎定义的集群身份（PostgreSQL 为 system_identifier/主版本）
+	Identity string `json:"identity"`
 	// RestoreTime 该备份对应的恢复时间点（Unix 秒），优先取 restic summary.backup_end，缺失时回退运行完成时间或快照时间
 	RestoreTime int64 `json:"restore_time"`
 	// ArchiveSize 本节点可下载归档大小（字节）；-1 表示未知
 	ArchiveSize int64 `json:"archive_size"`
 	// Path 本节点在快照内的归档路径（用于单节点下载/抢救）
 	Path string `json:"path"`
-	// Filename 本节点的服务端下载文件名（元数据损坏时回退为 <任务名>-physical-<短ID>.tar）
+	// Filename 本节点的服务端下载文件名（元数据损坏时回退为 <任务名>-archive-<短ID>.tar）
 	Filename string `json:"filename"`
 	// Recoverable 祖先链是否完整可恢复
 	Recoverable bool `json:"recoverable"`
 	// BrokenReason 不可恢复时缺失或异常的环节说明；可恢复时为空
 	BrokenReason string `json:"broken_reason"`
 	// Chain 恢复该时间点所需的有序快照节点（从全量到当前快照为止）；断链时仅包含现存片段
-	Chain []*PhysicalChainNode `json:"chain"`
-	// RestoreCommand 可复制的物理恢复步骤与命令；不可恢复时为空
+	Chain []*ChainNode `json:"chain"`
+	// RestoreCommand 可复制的恢复步骤与命令；不可恢复时为空
 	RestoreCommand string `json:"restore_command"`
 }
 
@@ -78,16 +81,19 @@ type Item struct {
 	BytesAdded int64 `json:"bytes_added"`
 	// Reasons 被保留的原因，由任务的保留规则演算得出：last | daily | weekly | monthly | dependency；演算失败时为空
 	Reasons []string `json:"reasons"`
-	// Physical PostgreSQL 物理备份快照的详情；非物理快照为空
-	Physical *PhysicalInfo `json:"physical,omitempty"`
+	// Chain 增量快照的链详情；非增量快照为空
+	Chain *ChainInfo `json:"chain,omitempty"`
 }
 
 type ListResponse struct {
-	JobName          string  `json:"job_name"`
-	SourceType       string  `json:"source_type"`
-	BackupMode       string  `json:"backup_mode"`
-	FullIntervalDays int     `json:"full_interval_days"`
-	Snapshots        []*Item `json:"snapshots"`
+	JobName    string `json:"job_name"`
+	SourceType string `json:"source_type"`
+	// BackupMode 任务当前的备份方式：logical | incremental
+	BackupMode string `json:"backup_mode"`
+	// IncrementalEngine 任务使用的增量引擎名；逻辑导出时为空
+	IncrementalEngine string  `json:"incremental_engine"`
+	FullIntervalDays  int     `json:"full_interval_days"`
+	Snapshots         []*Item `json:"snapshots"`
 }
 
 // FilesRequest 快照里某个目录的直接子项（懒加载一层），path 默认 /

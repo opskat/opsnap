@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/opskat/opsnap/internal/pkg/pgphysical"
+	"github.com/opskat/opsnap/internal/pkg/chain"
 )
 
 // 保留原因常量；顺序与快照页展示一致。
@@ -22,7 +22,7 @@ const (
 	ReasonWeekly = "weekly"
 	// ReasonMonthly 按月保留
 	ReasonMonthly = "monthly"
-	// ReasonDependency 仅因被后续保留的物理增量快照依赖而保留
+	// ReasonDependency 仅因被后续保留的增量快照依赖而保留
 	ReasonDependency = "dependency"
 )
 
@@ -41,17 +41,17 @@ type Decision struct {
 	Keep map[string][]string
 	// Remove 确认可以删除的快照完整 ID 列表
 	Remove []string
-	// Undecidable 因物理链元数据不可判定而被保守保护或元数据异常的快照 ID 列表
+	// Undecidable 因增量链元数据不可判定而被保守保护或元数据异常的快照 ID 列表
 	Undecidable []string
 	// Warnings 演算过程中产生的告警原因（元数据损坏或链关系不一致等）
 	Warnings []string
 }
 
 type parsedSnap struct {
-	input  SnapshotInput
-	runID  int64
-	isPhys bool
-	meta   pgphysical.Meta
+	input   SnapshotInput
+	runID   int64
+	isChain bool
+	node    chain.Node
 }
 
 type evalSlot struct {
@@ -82,10 +82,10 @@ type monthKey struct {
 // 演算规则：
 //   - 锚点统一取 snaps 中全部快照的最大 Time（而非墙上时间），任务暂停不会删空历史；
 //   - 日 / ISO 周 / 月切分与 7d/30d 窗口均按 loc 计算，loc 为 nil 时按 UTC；
-//   - 纯逻辑 / 非 PostgreSQL 任务在 long/custom 下按规范路径分组计数，保持与既有 restic forget 行为一致；
-//   - 包含物理快照的任务在 long/custom 下将同 RunID 的逻辑多库快照视为同一运行槽位，与物理快照共享保留名额；
-//   - 对被保留的物理快照做祖先闭包，仅因依赖而保留的祖先标记 ReasonDependency；
-//   - 物理链元数据不可判定时保守保护并写入 Undecidable 与 Warnings，绝不将受保护快照放入 Remove。
+//   - 不含增量快照的任务在 long/custom 下按规范路径分组计数，保持与既有 restic forget 行为一致；
+//   - 包含增量快照的任务在 long/custom 下将同 RunID 的逻辑多库快照视为同一运行槽位，与增量快照共享保留名额；
+//   - 对被保留的增量快照做祖先闭包，仅因依赖而保留的祖先标记 ReasonDependency；
+//   - 增量链元数据不可判定时保守保护并写入 Undecidable 与 Warnings，绝不将受保护快照放入 Remove。
 func Evaluate(policy Policy, snaps []SnapshotInput, loc *time.Location) (Decision, error) {
 	r, err := policy.normalize()
 	if err != nil {
@@ -99,12 +99,12 @@ func Evaluate(policy Policy, snaps []SnapshotInput, loc *time.Location) (Decisio
 		return dec, nil
 	}
 
-	items, byID, hasPhysical, err := parseSnapshots(snaps)
+	items, byID, hasChain, err := parseSnapshots(snaps)
 	if err != nil {
 		return Decision{}, err
 	}
 
-	selectByPolicy(r, items, hasPhysical, loc, dec.Keep)
+	selectByPolicy(r, items, hasChain, loc, dec.Keep)
 	applyPhysicalProtection(items, byID, &dec)
 	return dec, nil
 }
@@ -112,7 +112,7 @@ func Evaluate(policy Policy, snaps []SnapshotInput, loc *time.Location) (Decisio
 func parseSnapshots(snaps []SnapshotInput) ([]*parsedSnap, map[string]*parsedSnap, bool, error) {
 	items := make([]*parsedSnap, 0, len(snaps))
 	byID := make(map[string]*parsedSnap, len(snaps))
-	hasPhysical := false
+	hasChain := false
 
 	for _, s := range snaps {
 		if s.ID == "" {
@@ -121,15 +121,15 @@ func parseSnapshots(snaps []SnapshotInput) ([]*parsedSnap, map[string]*parsedSna
 		if _, dup := byID[s.ID]; dup {
 			return nil, nil, false, fmt.Errorf("重复的快照 ID：%s", s.ID)
 		}
-		meta, isPhys, _ := pgphysical.ParseTags(s.Tags)
-		if isPhys {
-			hasPhysical = true
+		node, isChain, _ := chain.ParseTags(s.Tags)
+		if isChain {
+			hasChain = true
 		}
 		ps := &parsedSnap{
-			input:  s,
-			runID:  effectiveRunID(s),
-			isPhys: isPhys,
-			meta:   meta,
+			input:   s,
+			runID:   effectiveRunID(s),
+			isChain: isChain,
+			node:    node,
 		}
 		items = append(items, ps)
 		byID[s.ID] = ps
@@ -137,14 +137,14 @@ func parseSnapshots(snaps []SnapshotInput) ([]*parsedSnap, map[string]*parsedSna
 
 	// 按时间倒序排列；同一时刻下链序号大的在前，其余按 ID 倒序以保证确定性
 	slices.SortFunc(items, compareParsedSnapDesc)
-	return items, byID, hasPhysical, nil
+	return items, byID, hasChain, nil
 }
 
 func compareParsedSnapDesc(a, b *parsedSnap) int {
 	if c := b.input.Time.Compare(a.input.Time); c != 0 {
 		return c
 	}
-	if c := cmp.Compare(b.meta.Seq, a.meta.Seq); c != 0 {
+	if c := cmp.Compare(b.node.Seq, a.node.Seq); c != 0 {
 		return c
 	}
 	return cmp.Compare(b.input.ID, a.input.ID)
@@ -164,7 +164,7 @@ func effectiveRunID(s SnapshotInput) int64 {
 	return 0
 }
 
-func selectByPolicy(r rule, items []*parsedSnap, hasPhysical bool, loc *time.Location, keep map[string][]string) {
+func selectByPolicy(r rule, items []*parsedSnap, hasChain bool, loc *time.Location, keep map[string][]string) {
 	if r.withinDays > 0 {
 		// items 已按时间倒序，首项时间即任务全部有效快照的最新时间
 		anchor := items[0].input.Time
@@ -177,8 +177,8 @@ func selectByPolicy(r rule, items []*parsedSnap, hasPhysical bool, loc *time.Loc
 		return
 	}
 
-	if !hasPhysical {
-		// 纯逻辑 / 非 PostgreSQL 任务：按规范化路径分组，各自执行日/周/月桶计数
+	if !hasChain {
+		// 不含增量快照的任务：按规范化路径分组，各自执行日/周/月桶计数
 		groups := make(map[string][]*parsedSnap)
 		var groupKeys []string
 		for _, item := range items {
@@ -203,11 +203,11 @@ func selectByPolicy(r rule, items []*parsedSnap, hasPhysical bool, loc *time.Loc
 		return
 	}
 
-	// 包含物理快照的混合或纯物理任务：物理快照各自占一个槽位，同 RunID 的逻辑多库快照共享一个运行槽位
+	// 包含增量快照的混合或纯增量任务：增量快照各自占一个槽位，同 RunID 的逻辑多库快照共享一个运行槽位
 	slots := make([]*evalSlot, 0, len(items))
 	logicalRunSlots := make(map[int64]*evalSlot)
 	for _, item := range items {
-		if !item.isPhys && item.runID > 0 {
+		if !item.isChain && item.runID > 0 {
 			if slot, ok := logicalRunSlots[item.runID]; ok {
 				slot.snaps = append(slot.snaps, item)
 				if item.input.Time.After(slot.at) {
@@ -227,7 +227,7 @@ func selectByPolicy(r rule, items []*parsedSnap, hasPhysical bool, loc *time.Loc
 		slots = append(slots, &evalSlot{
 			key:   item.input.ID,
 			at:    item.input.Time,
-			seq:   item.meta.Seq,
+			seq:   item.node.Seq,
 			snaps: []*parsedSnap{item},
 		})
 	}
@@ -308,10 +308,10 @@ func applyPhysicalProtection(items []*parsedSnap, byID map[string]*parsedSnap, d
 
 	protectEarlierInChain := func(chainID string, ref *parsedSnap) {
 		for _, other := range items {
-			if !other.isPhys || other.input.ID == ref.input.ID {
+			if !other.isChain || other.input.ID == ref.input.ID {
 				continue
 			}
-			if other.meta.ChainID != chainID {
+			if other.node.ChainID != chainID {
 				continue
 			}
 			if isEarlierInChain(other, ref) {
@@ -320,26 +320,26 @@ func applyPhysicalProtection(items []*parsedSnap, byID map[string]*parsedSnap, d
 		}
 	}
 
-	// 1. 先检查所有元数据损坏的物理快照，按最保守策略保护
+	// 1. 先检查所有元数据损坏的增量快照，按最保守策略保护
 	for _, item := range items {
-		if !item.isPhys || item.meta.Valid {
+		if !item.isChain || item.node.Valid {
 			continue
 		}
 		protected[item.input.ID] = true
 		undecidable[item.input.ID] = true
-		if item.meta.ChainID == "" {
+		if item.node.ChainID == "" {
 			protectAllPhysical = true
-			dec.Warnings = append(dec.Warnings, fmt.Sprintf("物理快照 %s 链标识无法判定（%v），已跳过全部物理快照删除", item.input.ID, item.meta.Err))
+			dec.Warnings = append(dec.Warnings, fmt.Sprintf("增量快照 %s 链标识无法判定（%v），已跳过全部增量快照删除", item.input.ID, item.node.Err))
 		} else {
-			protectEarlierInChain(item.meta.ChainID, item)
-			dec.Warnings = append(dec.Warnings, fmt.Sprintf("物理快照 %s（链 %s）元数据无法判定（%v），已保护同链更早物理快照", item.input.ID, item.meta.ChainID, item.meta.Err))
+			protectEarlierInChain(item.node.ChainID, item)
+			dec.Warnings = append(dec.Warnings, fmt.Sprintf("增量快照 %s（链 %s）元数据无法判定（%v），已保护同链更早增量快照", item.input.ID, item.node.ChainID, item.node.Err))
 		}
 	}
 
-	// 2. 对被保留规则选中的有效物理快照递归计算祖先闭包
+	// 2. 对被保留规则选中的有效增量快照递归计算祖先闭包
 	walked := make(map[string]bool)
 	for _, item := range items {
-		if !item.isPhys || !item.meta.Valid || len(dec.Keep[item.input.ID]) == 0 {
+		if !item.isChain || !item.node.Valid || len(dec.Keep[item.input.ID]) == 0 {
 			continue
 		}
 		if walked[item.input.ID] {
@@ -347,13 +347,13 @@ func applyPhysicalProtection(items []*parsedSnap, byID map[string]*parsedSnap, d
 		}
 		visited := map[string]bool{item.input.ID: true}
 		cur := item
-		for cur.meta.Kind == pgphysical.KindInc {
-			parentID := cur.meta.ParentID
+		for cur.node.Kind == chain.KindInc {
+			parentID := cur.node.ParentID
 			if visited[parentID] {
 				protected[cur.input.ID] = true
 				undecidable[cur.input.ID] = true
-				protectEarlierInChain(cur.meta.ChainID, cur)
-				dec.Warnings = append(dec.Warnings, fmt.Sprintf("物理快照 %s（链 %s）父指针存在循环引用 %s，已保护同链更早物理快照", cur.input.ID, cur.meta.ChainID, parentID))
+				protectEarlierInChain(cur.node.ChainID, cur)
+				dec.Warnings = append(dec.Warnings, fmt.Sprintf("增量快照 %s（链 %s）父指针存在循环引用 %s，已保护同链更早增量快照", cur.input.ID, cur.node.ChainID, parentID))
 				break
 			}
 			parent, ok := byID[parentID]
@@ -362,27 +362,26 @@ func applyPhysicalProtection(items []*parsedSnap, byID map[string]*parsedSnap, d
 				break
 			}
 			visited[parentID] = true
-			if !parent.isPhys {
+			if !parent.isChain {
 				protected[cur.input.ID] = true
 				protected[parentID] = true
 				undecidable[cur.input.ID] = true
-				protectEarlierInChain(cur.meta.ChainID, cur)
-				dec.Warnings = append(dec.Warnings, fmt.Sprintf("物理快照 %s（链 %s）父快照 %s 不是物理快照，已保护相关快照", cur.input.ID, cur.meta.ChainID, parentID))
+				protectEarlierInChain(cur.node.ChainID, cur)
+				dec.Warnings = append(dec.Warnings, fmt.Sprintf("增量快照 %s（链 %s）父快照 %s 不是增量快照，已保护相关快照", cur.input.ID, cur.node.ChainID, parentID))
 				break
 			}
-			if !parent.meta.Valid {
-				// 已在步骤 1 中登记告警并保护该损坏节点及其同链更早 / 全部物理快照
+			if !parent.node.Valid {
+				// 已在步骤 1 中登记告警并保护该损坏节点及其同链更早 / 全部增量快照
 				break
 			}
-			if parent.meta.ChainID != cur.meta.ChainID ||
-				parent.meta.SystemID != cur.meta.SystemID ||
-				parent.meta.PGMajor != cur.meta.PGMajor ||
-				parent.meta.Seq != cur.meta.Seq-1 {
+			if parent.node.ChainID != cur.node.ChainID ||
+				parent.node.Identity != cur.node.Identity ||
+				parent.node.Seq != cur.node.Seq-1 {
 				protected[cur.input.ID] = true
 				protected[parentID] = true
 				undecidable[cur.input.ID] = true
-				protectEarlierInChain(cur.meta.ChainID, cur)
-				dec.Warnings = append(dec.Warnings, fmt.Sprintf("物理快照 %s（链 %s）与父快照 %s 链元数据不一致，已保护相关快照", cur.input.ID, cur.meta.ChainID, parentID))
+				protectEarlierInChain(cur.node.ChainID, cur)
+				dec.Warnings = append(dec.Warnings, fmt.Sprintf("增量快照 %s（链 %s）与父快照 %s 链元数据不一致，已保护相关快照", cur.input.ID, cur.node.ChainID, parentID))
 				break
 			}
 			if len(dec.Keep[parentID]) == 0 {
@@ -400,7 +399,7 @@ func applyPhysicalProtection(items []*parsedSnap, byID map[string]*parsedSnap, d
 
 	if protectAllPhysical {
 		for _, item := range items {
-			if item.isPhys {
+			if item.isChain {
 				protected[item.input.ID] = true
 			}
 		}
@@ -432,11 +431,11 @@ func isEarlierInChain(other, ref *parsedSnap) bool {
 	if other.input.Time.Before(ref.input.Time) {
 		return true
 	}
-	if ref.meta.Seq > 0 && other.meta.Seq > 0 {
-		if other.meta.Seq < ref.meta.Seq {
+	if ref.node.Seq > 0 && other.node.Seq > 0 {
+		if other.node.Seq < ref.node.Seq {
 			return true
 		}
-		if other.meta.Seq > ref.meta.Seq {
+		if other.node.Seq > ref.node.Seq {
 			return false
 		}
 	}

@@ -18,10 +18,12 @@ import (
 	runapi "github.com/opskat/opsnap/internal/api/run"
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 	"github.com/opskat/opsnap/internal/model/entity/run_entity"
+	"github.com/opskat/opsnap/internal/pkg/chain"
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/executor"
 	"github.com/opskat/opsnap/internal/pkg/pgphysical"
 	"github.com/opskat/opsnap/internal/pkg/secret"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 	"github.com/opskat/opsnap/internal/repository/run_repo"
 )
@@ -141,7 +143,7 @@ func (f *fixture) pgPhysicalJob(t *testing.T, intervalDays int) *job_entity.Job 
 	return f.addJob(t, &job_entity.Job{
 		Name:             "pg-phys",
 		SourceType:       job_entity.SourcePostgres,
-		BackupMode:       job_entity.BackupModePhysical,
+		BackupMode:       job_entity.BackupModeIncremental,
 		ConnMode:         job_entity.ConnDirect,
 		DBHost:           "10.0.0.8",
 		DBPort:           5432,
@@ -165,31 +167,43 @@ func (f *fixture) withPGPhysical(
 		runner = f.exec
 	}
 	f.svc = newRun(Deps{
-		Runner:            runner,
-		Now:               now,
-		DataDir:           f.dataDir,
-		Self:              "/opt/opsnap/opsnap",
-		ListDatabases:     f.lister.list,
-		Notify:            f.notify.send,
-		InspectPGPhysical: inspect,
+		Runner:        runner,
+		Now:           now,
+		DataDir:       f.dataDir,
+		Self:          "/opt/opsnap/opsnap",
+		ListDatabases: f.lister.list,
+		Notify:        f.notify.send,
 	})
+	if inspect != nil {
+		old := inspectPG
+		f.t.Cleanup(func() { inspectPG = old })
+		inspectPG = inspect
+	}
 }
 
-func (f *fixture) seedCommittedManifest(t *testing.T, jobID int64, snapID, chainID string, seq int, sysID string, major int, raw []byte) {
+// savedStateOf 读取任务已保存的引擎状态并解析；没有时返回 nil
+func (f *fixture) savedStateOf(t *testing.T, jobID int64) *SavedState {
 	t.Helper()
-	m := &job_entity.JobPGManifest{
-		JobID:      jobID,
-		SnapshotID: snapID,
-		ChainID:    chainID,
-		Seq:        seq,
-		SystemID:   sysID,
-		PGMajor:    major,
-		Createtime: 100,
-		Updatetime: 100,
+	st, err := loadSavedState(f.ctx, pgPhysicalEngine{}, jobID)
+	require.NoError(t, err)
+	return st
+}
+
+// seedSavedState 直接写入一份已保存的引擎状态（模拟上一次成功备份后留下的清单）
+// seedSavedState 写入一份已保存的引擎状态；seq 为 1 时是全量节点，否则是 parentID 之下的增量节点
+func (f *fixture) seedSavedState(t *testing.T, jobID int64, snapID, chainID string, seq int, parentID, sysID string, major int, raw []byte) {
+	t.Helper()
+	eng := pgPhysicalEngine{}
+	kind := chain.KindFull
+	if seq > 1 {
+		kind = chain.KindInc
 	}
-	require.NoError(t, m.SetManifest(raw))
-	require.NoError(t, job_repo.Job().StagePGManifest(f.ctx, m))
-	require.NoError(t, job_repo.Job().CommitPGManifest(f.ctx, jobID, snapID, 100))
+	node := pgphysical.NewNode(kind, chainID, seq, parentID, sysID, major)
+	payload, err := eng.EncodeState(node, snapID, raw)
+	require.NoError(t, err)
+	st := &job_entity.JobBackupState{JobID: jobID, Engine: eng.Name(), RunID: 100, Createtime: 100, Updatetime: 100}
+	require.NoError(t, st.SetState(payload))
+	require.NoError(t, backupstate_repo.BackupState().Save(f.ctx, st))
 }
 
 func TestPGPhysicalChainSelection(t *testing.T) {
@@ -233,24 +247,21 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		assert.Contains(t, backups[0].Env, "PGPASSWORD="+dbPassword)
 		assert.Contains(t, backups[0].Env, "LC_ALL=C")
 
-		meta, isPhys, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		meta, isPhys, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 		require.NoError(t, err)
 		require.True(t, isPhys)
-		assert.Equal(t, pgphysical.KindFull, meta.Kind)
+		assert.Equal(t, chain.KindFull, meta.Kind)
 		assert.Equal(t, 1, meta.Seq)
 		assert.Empty(t, meta.ParentID)
-		assert.Equal(t, testPGSysID, meta.SystemID)
-		assert.Equal(t, 18, meta.PGMajor)
+		assert.Equal(t, testPGSysID+"/18", meta.Identity)
 		assert.NotEmpty(t, meta.ChainID)
 
 		// 清单已提交落库
-		saved, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, j.ID)
-		require.NoError(t, err)
+		saved := f.savedStateOf(t, j.ID)
 		require.NotNil(t, saved)
 		assert.Equal(t, testFullID1, saved.SnapshotID)
-		assert.Equal(t, meta.ChainID, saved.ChainID)
-		assert.Equal(t, 1, saved.Seq)
-		assert.True(t, saved.Committed)
+		assert.Equal(t, meta.ChainID, saved.Node.ChainID)
+		assert.Equal(t, 1, saved.Node.Seq)
 
 		// 临时清单文件已清理
 		require.Len(t, mr.outPaths, 1)
@@ -267,21 +278,20 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 			wantKind string
 			wantSeq  int
 		}{
-			{"差 1 秒未到边界仍增量", 7*24*time.Hour - 5*time.Minute - time.Second, pgphysical.KindInc, 2},
-			{"恰好满 N*24h-5m 改做全量", 7*24*time.Hour - 5*time.Minute, pgphysical.KindFull, 1},
+			{"差 1 秒未到边界仍增量", 7*24*time.Hour - 5*time.Minute - time.Second, chain.KindInc, 2},
+			{"恰好满 N*24h-5m 改做全量", 7*24*time.Hour - 5*time.Minute, chain.KindFull, 1},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := setupRunTest(t)
 				j := f.pgPhysicalJob(t, 7)
 				prevRaw := makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100")
-				f.seedCommittedManifest(t, j.ID, testFullID1, "chain-a", 1, testPGSysID, 18, prevRaw)
+				f.seedSavedState(t, j.ID, testFullID1, "chain-a", 1, "", testPGSysID, 18, prevRaw)
 
 				// backup_start 早于 snapshot.time 10 分钟，验证以 backup_start 为准
 				backupStart := baseTime
 				snapTime := baseTime.Add(10 * time.Minute)
-				fullTags := append([]string{jobTag(j.ID), "run:1"}, pgphysical.FormatTags(pgphysical.Meta{
-					Kind: pgphysical.KindFull, ChainID: "chain-a", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-				})...)
+				fullTags := append([]string{jobTag(j.ID), "run:1"}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+					Kind: chain.KindFull, ChainID: "chain-a", Seq: 1, Identity: testPGSysID + "/18"})...)
 				f.exec.On(executor.Match("restic", "snapshots"), executor.Step{
 					Output: "[" + makeSnapJSON(testFullID1, snapTime, &backupStart, []string{"/" + pgphysical.SnapshotPath}, fullTags) + "]",
 				})
@@ -300,17 +310,17 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 
 				backups := calls(f.exec, "restic", "backup")
 				require.Len(t, backups, 1)
-				meta, isPhys, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+				meta, isPhys, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 				require.NoError(t, err)
 				require.True(t, isPhys)
 				assert.Equal(t, tc.wantKind, meta.Kind)
 				assert.Equal(t, tc.wantSeq, meta.Seq)
-				if tc.wantKind == pgphysical.KindInc {
+				if tc.wantKind == chain.KindInc {
 					assert.Equal(t, "chain-a", meta.ChainID)
 					assert.Equal(t, testFullID1, meta.ParentID)
 					require.Len(t, mr.inPaths, 1)
 					assert.Equal(t, os.FileMode(0o600), mr.inModes[0], "临时输入清单权限必须为 0600")
-					assert.Equal(t, prevRaw, mr.inContents[0])
+					assert.JSONEq(t, string(prevRaw), string(mr.inContents[0]), "传给 --incremental 的应是上一次备份的清单")
 					_, statErr := os.Stat(mr.inPaths[0])
 					assert.True(t, os.IsNotExist(statErr), "临时输入清单应已删除")
 				} else {
@@ -326,11 +336,10 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 0)
 		prevRaw := makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100")
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-0", 1, testPGSysID, 18, prevRaw)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-0", 1, "", testPGSysID, 18, prevRaw)
 
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-0", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-0", Seq: 1, Identity: testPGSysID + "/18"})...)
 		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{
 			Output: "[" + makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags) + "]",
 		})
@@ -348,9 +357,9 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
 		backups := calls(f.exec, "restic", "backup")
 		require.Len(t, backups, 1)
-		meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 		require.NoError(t, err)
-		assert.Equal(t, pgphysical.KindInc, meta.Kind)
+		assert.Equal(t, chain.KindInc, meta.Kind)
 		assert.Equal(t, "chain-0", meta.ChainID)
 		assert.Equal(t, testFullID1, meta.ParentID)
 	})
@@ -368,9 +377,8 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 					WALSummaries: []PGWALSummary{{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/3000000"}},
 				},
 				snapshots: "[" + makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath},
-					append([]string{"job:1"}, pgphysical.FormatTags(pgphysical.Meta{
-						Kind: pgphysical.KindFull, ChainID: "chain-x", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-					})...)) + "]",
+					append([]string{"job:1"}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+						Kind: chain.KindFull, ChainID: "chain-x", Seq: 1, Identity: testPGSysID + "/18"})...)) + "]",
 			},
 			{
 				name: "PG 主版本变化",
@@ -379,9 +387,8 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 					WALSummaries: []PGWALSummary{{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/3000000"}},
 				},
 				snapshots: "[" + makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath},
-					append([]string{"job:1"}, pgphysical.FormatTags(pgphysical.Meta{
-						Kind: pgphysical.KindFull, ChainID: "chain-x", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-					})...)) + "]",
+					append([]string{"job:1"}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+						Kind: chain.KindFull, ChainID: "chain-x", Seq: 1, Identity: testPGSysID + "/18"})...)) + "]",
 			},
 			{
 				name:      "换仓库后目标存储位置无参考快照",
@@ -393,21 +400,18 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 				info: healthyInfo,
 				// 只有 seq=2 的增量，没有它的父快照 testFullID1
 				snapshots: "[" + makeSnapJSON(testIncID2, baseTime.Add(time.Hour), nil, []string{"/" + pgphysical.SnapshotPath},
-					append([]string{"job:1"}, pgphysical.FormatTags(pgphysical.Meta{
-						Kind: pgphysical.KindInc, ChainID: "chain-x", Seq: 2, ParentID: testFullID1, SystemID: testPGSysID, PGMajor: 18,
-					})...)) + "]",
+					append([]string{"job:1"}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+						Kind: chain.KindInc, ChainID: "chain-x", Seq: 2, ParentID: testFullID1, Identity: testPGSysID + "/18"})...)) + "]",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := setupRunTest(t)
 				j := f.pgPhysicalJob(t, 7)
-				prevSnap := testFullID1
-				prevSeq := 1
+				prevSnap, prevSeq, prevParent := testFullID1, 1, ""
 				if tc.name == "外部删掉祖先导致链不完整" {
-					prevSnap = testIncID2
-					prevSeq = 2
+					prevSnap, prevSeq, prevParent = testIncID2, 2, testFullID1
 				}
-				f.seedCommittedManifest(t, j.ID, prevSnap, "chain-x", prevSeq, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+				f.seedSavedState(t, j.ID, prevSnap, "chain-x", prevSeq, prevParent, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
 				f.exec.On(executor.Match("restic", "snapshots"), executor.Step{Output: tc.snapshots})
 				mr := &manifestWritingRunner{
 					Fake:      f.exec,
@@ -422,9 +426,9 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 				require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
 				backups := calls(f.exec, "restic", "backup")
 				require.Len(t, backups, 1)
-				meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+				meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 				require.NoError(t, err)
-				assert.Equal(t, pgphysical.KindFull, meta.Kind)
+				assert.Equal(t, chain.KindFull, meta.Kind)
 				assert.Equal(t, 1, meta.Seq)
 				assert.NotEqual(t, "chain-x", meta.ChainID)
 			})
@@ -434,17 +438,15 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 	t.Run("绝不引用失败运行的残余物理快照", func(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 7)
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-ok", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		f.seedSavedState(t, j.ID, testFullID1, "chain-ok", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
 		failedRun := run_entity.New(j.ID, j.Name, run_entity.TriggerManual, baseTime.Add(time.Hour))
 		failedRun.Status = run_entity.StatusFailed
 		require.NoError(t, run_repo.Run().Create(f.ctx, failedRun))
 
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-ok", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
-		orphanTags := append([]string{jobTag(j.ID), fmt.Sprintf("run:%d", failedRun.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindInc, ChainID: "chain-ok", Seq: 2, ParentID: testFullID1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-ok", Seq: 1, Identity: testPGSysID + "/18"})...)
+		orphanTags := append([]string{jobTag(j.ID), fmt.Sprintf("run:%d", failedRun.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindInc, ChainID: "chain-ok", Seq: 2, ParentID: testFullID1, Identity: testPGSysID + "/18"})...)
 		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{
 			Output: "[" + strings.Join([]string{
 				makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags),
@@ -464,9 +466,9 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
 		backups := calls(f.exec, "restic", "backup")
 		require.Len(t, backups, 1)
-		meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 		require.NoError(t, err)
-		assert.Equal(t, pgphysical.KindInc, meta.Kind)
+		assert.Equal(t, chain.KindInc, meta.Kind)
 		assert.Equal(t, 2, meta.Seq)
 		assert.Equal(t, testFullID1, meta.ParentID, "应以已提交清单对应的成功快照为父，而非失败残余快照")
 	})
@@ -474,10 +476,9 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 	t.Run("缺失 summary.backup_start 时退回 snapshot.time 判断全量间隔", func(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 3)
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-ts", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-ts", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-ts", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-ts", Seq: 1, Identity: testPGSysID + "/18"})...)
 		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{
 			Output: "[" + makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags) + "]",
 		})
@@ -494,9 +495,9 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
 		backups := calls(f.exec, "restic", "backup")
 		require.Len(t, backups, 1)
-		meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 		require.NoError(t, err)
-		assert.Equal(t, pgphysical.KindFull, meta.Kind)
+		assert.Equal(t, chain.KindFull, meta.Kind)
 	})
 
 	t.Run("本地清单缺失或损坏时自动降级全量并记成功", func(t *testing.T) {
@@ -511,11 +512,13 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 				f := setupRunTest(t)
 				j := f.pgPhysicalJob(t, 7)
 				if tc.corrupt {
-					f.seedCommittedManifest(t, j.ID, testFullID1, "chain-bad", 1, testPGSysID, 18, []byte("not-json"))
+					// 绕过引擎编码直接写入一段不是合法状态的密文，模拟落库内容损坏
+					st := &job_entity.JobBackupState{JobID: j.ID, Engine: "pg-physical", RunID: 100, Createtime: 100, Updatetime: 100}
+					require.NoError(t, st.SetState([]byte("not-json")))
+					require.NoError(t, backupstate_repo.BackupState().Save(f.ctx, st))
 				}
-				fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-					Kind: pgphysical.KindFull, ChainID: "chain-bad", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-				})...)
+				fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+					Kind: chain.KindFull, ChainID: "chain-bad", Seq: 1, Identity: testPGSysID + "/18"})...)
 				f.exec.On(executor.Match("restic", "snapshots"), executor.Step{
 					Output: "[" + makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags) + "]",
 				})
@@ -533,9 +536,9 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 				assert.Contains(t, logText(r), "增量不可用，已改做全量")
 				backups := calls(f.exec, "restic", "backup")
 				require.Len(t, backups, 1)
-				meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+				meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 				require.NoError(t, err)
-				assert.Equal(t, pgphysical.KindFull, meta.Kind)
+				assert.Equal(t, chain.KindFull, meta.Kind)
 			})
 		}
 	})
@@ -556,7 +559,7 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		f := setupRunTest(t)
 		_, srvID := f.sshServer(t)
 		j := f.addJob(t, &job_entity.Job{
-			Name: "pg-ssh", SourceType: job_entity.SourcePostgres, BackupMode: job_entity.BackupModePhysical,
+			Name: "pg-ssh", SourceType: job_entity.SourcePostgres, BackupMode: job_entity.BackupModeIncremental,
 			ServerID: srvID, ConnMode: job_entity.ConnSSH, DBHost: "127.0.0.1", DBPort: 5432,
 			DBUser: "replicator", DBPassword: dbPassword, FullIntervalDays: 7,
 		})
@@ -589,10 +592,9 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 	t.Run("真实 PG 的 WAL Summarizer 短暂追赶时等待落盘后正常增量", func(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 7)
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-wait", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-wait", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-wait", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-wait", Seq: 1, Identity: testPGSysID + "/18"})...)
 		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{
 			Output: "[" + makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags) + "]",
 		})
@@ -619,18 +621,17 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		assert.Equal(t, 2, callsCount)
 		backups := calls(f.exec, "restic", "backup")
 		require.Len(t, backups, 1)
-		meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 		require.NoError(t, err)
-		assert.Equal(t, pgphysical.KindInc, meta.Kind)
+		assert.Equal(t, chain.KindInc, meta.Kind)
 	})
 
 	t.Run("参考备份刚完成且无中间检查点（summarized_lsn==Start-LSN）时直接增量不误降级", func(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 7)
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-imm", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-imm", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-imm", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-imm", Seq: 1, Identity: testPGSysID + "/18"})...)
 		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{
 			Output: "[" + makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags) + "]",
 		})
@@ -658,9 +659,9 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		assert.Equal(t, 1, callsCount, "无需额外轮询等待即可直接执行增量")
 		backups := calls(f.exec, "restic", "backup")
 		require.Len(t, backups, 1)
-		meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 		require.NoError(t, err)
-		assert.Equal(t, pgphysical.KindInc, meta.Kind)
+		assert.Equal(t, chain.KindInc, meta.Kind)
 		assert.Equal(t, "chain-imm", meta.ChainID)
 		assert.Equal(t, testFullID1, meta.ParentID)
 	})
@@ -671,10 +672,9 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 
 	seedExistingFull := func(t *testing.T, f *fixture, j *job_entity.Job) {
 		t.Helper()
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-1", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-1", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-1", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-1", Seq: 1, Identity: testPGSysID + "/18"})...)
 		f.exec.On(func(c cmdbuild.Cmd) bool {
 			return c.Name == "restic" && len(c.Args) > 0 && c.Args[0] == "snapshots" && strings.Contains(strings.Join(c.Args, " "), "run:")
 		}, executor.Step{Output: "[]"})
@@ -704,9 +704,9 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 
 		backups := calls(f.exec, "restic", "backup")
 		require.Len(t, backups, 1)
-		meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 		require.NoError(t, err)
-		assert.Equal(t, pgphysical.KindFull, meta.Kind)
+		assert.Equal(t, chain.KindFull, meta.Kind)
 		assert.NotEqual(t, "chain-1", meta.ChainID)
 	})
 
@@ -757,9 +757,9 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 				assert.Contains(t, logText(r), "增量不可用，已改做全量")
 				backups := calls(f.exec, "restic", "backup")
 				require.Len(t, backups, 1)
-				meta, _, err := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
+				meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
 				require.NoError(t, err)
-				assert.Equal(t, pgphysical.KindFull, meta.Kind)
+				assert.Equal(t, chain.KindFull, meta.Kind)
 			})
 		}
 	})
@@ -767,10 +767,9 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 	t.Run("增量执行失败触发回滚核验后改做全量成功", func(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 7)
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-1", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-1", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-1", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-1", Seq: 1, Identity: testPGSysID + "/18"})...)
 		f.exec.On(func(c cmdbuild.Cmd) bool {
 			return c.Name == "restic" && len(c.Args) > 0 && c.Args[0] == "snapshots" && strings.Contains(strings.Join(c.Args, " "), "run:")
 		}, executor.Step{Output: "[]"})
@@ -811,10 +810,10 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 		assert.Contains(t, forgets[0].Args, testOrphanID)
 		backups := calls(f.exec, "restic", "backup")
 		require.Len(t, backups, 2)
-		m1, _, _ := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[0]))
-		m2, _, _ := pgphysical.ParseTags(parseTagsFromBackupCmd(backups[1]))
-		assert.Equal(t, pgphysical.KindInc, m1.Kind)
-		assert.Equal(t, pgphysical.KindFull, m2.Kind)
+		m1, _, _ := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		m2, _, _ := chain.ParseTags(parseTagsFromBackupCmd(backups[1]))
+		assert.Equal(t, chain.KindInc, m1.Kind)
+		assert.Equal(t, chain.KindFull, m2.Kind)
 	})
 
 	t.Run("增量回滚撞锁或删除半成品失败：不得降级做全量，本次运行失败", func(t *testing.T) {
@@ -829,10 +828,9 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				f := setupRunTest(t)
 				j := f.pgPhysicalJob(t, 7)
-				f.seedCommittedManifest(t, j.ID, testFullID1, "chain-1", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
-				fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-					Kind: pgphysical.KindFull, ChainID: "chain-1", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-				})...)
+				f.seedSavedState(t, j.ID, testFullID1, "chain-1", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+				fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+					Kind: chain.KindFull, ChainID: "chain-1", Seq: 1, Identity: testPGSysID + "/18"})...)
 				f.exec.On(func(c cmdbuild.Cmd) bool {
 					return c.Name == "restic" && len(c.Args) > 0 && c.Args[0] == "snapshots" && strings.Contains(strings.Join(c.Args, " "), "run:")
 				}, executor.Step{Output: "[]"})
@@ -951,8 +949,7 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 		r := f.run(t, j.ID, run_entity.TriggerManual)
 		assert.Equal(t, run_entity.StatusFailed, r.Status)
 		assert.Empty(t, r.SnapshotIDs)
-		saved, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, j.ID)
-		require.NoError(t, err)
+		saved := f.savedStateOf(t, j.ID)
 		require.NotNil(t, saved)
 		assert.Equal(t, testFullID1, saved.SnapshotID)
 	})
@@ -973,11 +970,10 @@ func TestPGPhysicalManifestAtomicity(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 7)
 		prevRaw := makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100")
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-atom", 1, testPGSysID, 18, prevRaw)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-atom", 1, "", testPGSysID, 18, prevRaw)
 
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-atom", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-atom", Seq: 1, Identity: testPGSysID + "/18"})...)
 		expiredSnap := makeSnapJSON(testExpiredID, baseTime.Add(-40*24*time.Hour), nil, []string{"/postgres/old.dump"}, []string{jobTag(j.ID)})
 		currentFull := makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags)
 		// preflight 和 export 返回当前全量，forget 返回含过期快照以触发 restic forget 阻塞
@@ -1006,10 +1002,9 @@ func TestPGPhysicalManifestAtomicity(t *testing.T) {
 		require.Eventually(t, func() bool { return len(calls(f.exec, "restic", "forget")) == 1 }, 10*time.Second, 10*time.Millisecond)
 
 		// 在 StepForget 进行中，新清单处于未提交态，已提交清单仍是 testFullID1
-		midCommitted, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, j.ID)
-		require.NoError(t, err)
-		require.NotNil(t, midCommitted)
-		assert.Equal(t, testFullID1, midCommitted.SnapshotID, "StepForget 完成前不得覆盖上一份已提交清单")
+		midSaved := f.savedStateOf(t, j.ID)
+		require.NotNil(t, midSaved)
+		assert.Equal(t, testFullID1, midSaved.SnapshotID, "StepForget 完成前不得覆盖上一份已保存的状态")
 
 		_, err = f.svc.Stop(f.ctx, &runapi.StopRequest{ID: runID, Confirm: true})
 		require.NoError(t, err)
@@ -1018,22 +1013,17 @@ func TestPGPhysicalManifestAtomicity(t *testing.T) {
 		assert.Contains(t, r.Reason, "手动停止")
 
 		// 回滚后上一份已提交清单仍然完整，暂存清单已被清理
-		afterCommitted, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, j.ID)
-		require.NoError(t, err)
-		require.NotNil(t, afterCommitted)
-		assert.Equal(t, testFullID1, afterCommitted.SnapshotID)
-		var count int64
-		require.NoError(t, f.db.Model(&job_entity.JobPGManifest{}).Where("job_id = ?", j.ID).Count(&count).Error)
-		assert.Equal(t, int64(1), count, "暂存的新清单应被回滚删除")
+		afterSaved := f.savedStateOf(t, j.ID)
+		require.NotNil(t, afterSaved)
+		assert.Equal(t, testFullID1, afterSaved.SnapshotID, "回滚后上一份已保存的状态仍然完整")
 	})
 
 	t.Run("截获的 backup_manifest 缺失或无效：回滚本次快照并保留上一份已提交清单", func(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 7)
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-atom2", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-atom2", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-atom2", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-atom2", Seq: 1, Identity: testPGSysID + "/18"})...)
 		f.exec.On(func(c cmdbuild.Cmd) bool {
 			return c.Name == "restic" && len(c.Args) > 0 && c.Args[0] == "snapshots" && strings.Contains(strings.Join(c.Args, " "), "run:")
 		}, executor.Step{Output: "[]"})
@@ -1052,8 +1042,7 @@ func TestPGPhysicalManifestAtomicity(t *testing.T) {
 		forgets := calls(f.exec, "restic", "forget")
 		require.Len(t, forgets, 1)
 		assert.Contains(t, forgets[0].Args, testIncID2, "清单无效必须回滚已生成的快照")
-		saved, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, j.ID)
-		require.NoError(t, err)
+		saved := f.savedStateOf(t, j.ID)
 		require.NotNil(t, saved)
 		assert.Equal(t, testFullID1, saved.SnapshotID)
 	})
@@ -1061,10 +1050,9 @@ func TestPGPhysicalManifestAtomicity(t *testing.T) {
 	t.Run("StepForget 撞锁延后：运行成功且新清单原子提交替换旧清单", func(t *testing.T) {
 		f := setupRunTest(t)
 		j := f.pgPhysicalJob(t, 7)
-		f.seedCommittedManifest(t, j.ID, testFullID1, "chain-lock", 1, testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
-		fullTags := append([]string{jobTag(j.ID)}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "chain-lock", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		f.seedSavedState(t, j.ID, testFullID1, "chain-lock", 1, "", testPGSysID, 18, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		fullTags := append([]string{jobTag(j.ID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "chain-lock", Seq: 1, Identity: testPGSysID + "/18"})...)
 		expiredSnap := makeSnapJSON(testExpiredID, baseTime.Add(-40*24*time.Hour), nil, []string{"/postgres/old.dump"}, []string{jobTag(j.ID)})
 		currentFull := makeSnapJSON(testFullID1, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, fullTags)
 		f.exec.On(executor.Match("restic", "snapshots"),
@@ -1087,14 +1075,9 @@ func TestPGPhysicalManifestAtomicity(t *testing.T) {
 		require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
 		assert.Equal(t, run_entity.StepSkipped, stepStatuses(r)["forget"])
 
-		saved, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, j.ID)
-		require.NoError(t, err)
+		saved := f.savedStateOf(t, j.ID)
 		require.NotNil(t, saved)
 		assert.Equal(t, testIncID2, saved.SnapshotID)
-		assert.True(t, saved.Committed)
-		var count int64
-		require.NoError(t, f.db.Model(&job_entity.JobPGManifest{}).Where("job_id = ?", j.ID).Count(&count).Error)
-		assert.Equal(t, int64(1), count, "提交新清单后旧清单应一并清理")
 	})
 }
 
@@ -1110,12 +1093,10 @@ func TestRetentionChainForgetAndPending(t *testing.T) {
 		})
 		jt := jobTag(j.ID)
 		// 10 天前的物理全量（按 7d 已过期，但被 1 天前的增量依赖 -> 必须保护）
-		oldFullTags := append([]string{jt}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
-		recentIncTags := append([]string{jt}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: testFullID1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		oldFullTags := append([]string{jt}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: testPGSysID + "/18"})...)
+		recentIncTags := append([]string{jt}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: testFullID1, Identity: testPGSysID + "/18"})...)
 		// 10 天前的旧逻辑快照（无依赖 -> 应删除）
 		snapsJSON := "[" + strings.Join([]string{
 			makeSnapJSON(testFullID1, baseTime.Add(-10*24*time.Hour), nil, []string{"/" + pgphysical.SnapshotPath}, oldFullTags),
@@ -1143,7 +1124,7 @@ func TestRetentionChainForgetAndPending(t *testing.T) {
 		jt := jobTag(j.ID)
 		// 损坏的物理快照（缺少 pg-chain 与 pg-kind 等）
 		snapsJSON := "[" + strings.Join([]string{
-			makeSnapJSON(testFullID1, baseTime.Add(-10*24*time.Hour), nil, []string{"/" + pgphysical.SnapshotPath}, []string{jt, pgphysical.TagMode, "pg-kind:inc"}),
+			makeSnapJSON(testFullID1, baseTime.Add(-10*24*time.Hour), nil, []string{"/" + pgphysical.SnapshotPath}, []string{jt, "mode:pg-physical", "kind:inc"}),
 			makeSnapJSON(testFullID4, baseTime, nil, []string{"/redis/dump.rdb"}, []string{jt}),
 		}, ",") + "]"
 		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{Output: snapsJSON})
@@ -1161,7 +1142,7 @@ func TestRetentionChainForgetAndPending(t *testing.T) {
 		require.NoError(t, f.db.Model(&job_entity.Job{}).Where("id = ?", j.ID).Update("retention_preset", "7d").Error)
 		jt := jobTag(j.ID)
 		snapsJSON := "[" + strings.Join([]string{
-			makeSnapJSON(testFullID1, baseTime.Add(-10*24*time.Hour), nil, []string{"/" + pgphysical.SnapshotPath}, []string{jt, pgphysical.TagMode, "pg-kind:inc"}),
+			makeSnapJSON(testFullID1, baseTime.Add(-10*24*time.Hour), nil, []string{"/" + pgphysical.SnapshotPath}, []string{jt, "mode:pg-physical", "kind:inc"}),
 			makeSnapJSON(testExpiredID, baseTime.Add(-10*24*time.Hour), nil, []string{"/redis/dump.rdb"}, []string{jt}),
 			makeSnapJSON(testFullID4, baseTime, nil, []string{"/redis/dump.rdb"}, []string{jt}),
 		}, ",") + "]"
@@ -1185,15 +1166,12 @@ func TestRetentionChainForgetAndPending(t *testing.T) {
 		j := f.pendingJob(t, f.repoID, "待清理物理链", 1000)
 		require.NoError(t, f.db.Model(&job_entity.Job{}).Where("id = ?", j.ID).Update("retention_preset", "7d").Error)
 		jt := jobTag(j.ID)
-		keptFullTags := append([]string{jt}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "c-keep", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
-		keptIncTags := append([]string{jt}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindInc, ChainID: "c-keep", Seq: 2, ParentID: testFullID1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
-		expiredFullTags := append([]string{jt}, pgphysical.FormatTags(pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "c-old", Seq: 1, SystemID: testPGSysID, PGMajor: 18,
-		})...)
+		keptFullTags := append([]string{jt}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "c-keep", Seq: 1, Identity: testPGSysID + "/18"})...)
+		keptIncTags := append([]string{jt}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindInc, ChainID: "c-keep", Seq: 2, ParentID: testFullID1, Identity: testPGSysID + "/18"})...)
+		expiredFullTags := append([]string{jt}, chain.FormatTags(chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "c-old", Seq: 1, Identity: testPGSysID + "/18"})...)
 		snapsJSON := "[" + strings.Join([]string{
 			makeSnapJSON(testFullID1, baseTime.Add(-10*24*time.Hour), nil, []string{"/" + pgphysical.SnapshotPath}, keptFullTags),
 			makeSnapJSON(testIncID2, baseTime, nil, []string{"/" + pgphysical.SnapshotPath}, keptIncTags),
@@ -1462,17 +1440,12 @@ func TestPGPhysicalManifestRespectsMasterKeyRotationLock(t *testing.T) {
 
 	stageDone := make(chan error, 1)
 	go func() {
-		rec := &job_entity.JobPGManifest{
-			JobID:      j.ID,
-			SnapshotID: testFullID1,
-			ChainID:    "ch-rotate",
-			Seq:        1,
-			SystemID:   testPGSysID,
-			PGMajor:    18,
-			Createtime: 100,
-			Updatetime: 100,
+		st := &SavedState{
+			Node:       pgphysical.NewNode(chain.KindFull, "ch-rotate", 1, "", testPGSysID, 18),
+			SnapshotID: testFullID1, RunID: 100,
+			Payload: makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"),
 		}
-		stageDone <- stagePGManifest(f.ctx, rec, makeTestManifest(testPGSysID, 1, "0/2000028", "0/2000100"))
+		stageDone <- saveState(f.ctx, pgPhysicalEngine{}, j.ID, 100, st)
 	}()
 
 	select {
@@ -1491,21 +1464,18 @@ func TestPGPhysicalManifestRespectsMasterKeyRotationLock(t *testing.T) {
 	endRotate()
 
 	require.NoError(t, <-stageDone)
-	require.NoError(t, job_repo.Job().CommitPGManifest(f.ctx, j.ID, testFullID1, 110))
 
-	got, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, j.ID)
-	require.NoError(t, err)
+	got := f.savedStateOf(t, j.ID)
 	require.NotNil(t, got)
-	raw, err := got.DecodeManifest()
-	require.NoError(t, err, "轮换结束后落库的清单应可由新主密钥解密")
-	assert.Contains(t, string(raw), testPGSysID)
+	require.NoError(t, err, "轮换结束后落库的状态应可由新主密钥解密")
+	assert.Contains(t, string(got.Payload), testPGSysID)
 
 	// 验证读取并解密已提交清单也受主密钥轮换锁保护
 	endRotate2 := secret.BeginRotate()
-	loadDone := make(chan *committedPGManifest, 1)
+	loadDone := make(chan *SavedState, 1)
 	loadErr := make(chan error, 1)
 	go func() {
-		loaded, lerr := loadCommittedPGManifest(f.ctx, j.ID)
+		loaded, lerr := loadSavedState(f.ctx, pgPhysicalEngine{}, j.ID)
 		loadErr <- lerr
 		loadDone <- loaded
 	}()
@@ -1520,6 +1490,5 @@ func TestPGPhysicalManifestRespectsMasterKeyRotationLock(t *testing.T) {
 	require.NoError(t, <-loadErr)
 	loaded := <-loadDone
 	require.NotNil(t, loaded)
-	require.NoError(t, loaded.decodeErr)
-	assert.Contains(t, string(loaded.raw), testPGSysID)
+	assert.Contains(t, string(loaded.Payload), testPGSysID)
 }

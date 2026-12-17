@@ -4,10 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
@@ -59,15 +55,6 @@ type Probe interface {
 	ListDatabases(ctx context.Context, t Target) ([]Database, error)
 	// Diagnose 依次确认可达、认证、导出所需权限
 	Diagnose(ctx context.Context, t Target) Diagnosis
-}
-
-// PGClientInfo 内置 pg_basebackup 客户端检查结果
-type PGClientInfo struct {
-	Found       bool
-	Version     string
-	Major       int
-	SupportsInc bool
-	Err         string
 }
 
 // PGPhysicalDiagnosis PostgreSQL 物理模式的前置连接诊断结果。
@@ -139,56 +126,6 @@ func pgHBAUser(s string) string {
 		return quoteIdent(s)
 	}
 	return s
-}
-
-var (
-	pgClientParenMajorRe = regexp.MustCompile(`(?i)pg_basebackup\s+\([^)]*\)\s+(\d+)`)
-	pgClientDotMajorRe   = regexp.MustCompile(`\b(\d+)\.\d+`)
-)
-
-// parsePGBasebackupMajor 从 pg_basebackup --version 输出中提取主版本号
-func parsePGBasebackupMajor(out string) (int, bool) {
-	if m := pgClientParenMajorRe.FindStringSubmatch(out); len(m) == 2 {
-		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
-			return v, true
-		}
-	}
-	if m := pgClientDotMajorRe.FindStringSubmatch(out); len(m) == 2 {
-		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
-			return v, true
-		}
-	}
-	return 0, false
-}
-
-// defaultPGClient 检查本机（容器内置）的 pg_basebackup 版本与 --incremental 支持
-func defaultPGClient(ctx context.Context) PGClientInfo {
-	if _, err := exec.LookPath("pg_basebackup"); err != nil {
-		return PGClientInfo{Found: false, Err: err.Error()}
-	}
-	verCmd := exec.CommandContext(ctx, "pg_basebackup", "--version")
-	verCmd.Env = append(os.Environ(), "LC_ALL=C")
-	verOut, err := verCmd.CombinedOutput()
-	if err != nil {
-		return PGClientInfo{Found: true, Err: fmt.Sprintf("执行 pg_basebackup --version 失败：%v", err)}
-	}
-	version := strings.TrimSpace(string(verOut))
-	major, ok := parsePGBasebackupMajor(version)
-	if !ok {
-		return PGClientInfo{Found: true, Version: version, Err: fmt.Sprintf("无法解析 pg_basebackup 版本：%s", version)}
-	}
-	helpCmd := exec.CommandContext(ctx, "pg_basebackup", "--help")
-	helpCmd.Env = append(os.Environ(), "LC_ALL=C")
-	helpOut, err := helpCmd.CombinedOutput()
-	if err != nil {
-		return PGClientInfo{Found: true, Version: version, Major: major, Err: fmt.Sprintf("执行 pg_basebackup --help 失败：%v", err)}
-	}
-	return PGClientInfo{
-		Found:       true,
-		Version:     version,
-		Major:       major,
-		SupportsInc: strings.Contains(string(helpOut), "--incremental"),
-	}
 }
 
 // asProbeError 把驱动错误归类

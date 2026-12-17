@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   MAX_COUNT,
-  PHYSICAL_RETENTION_NOTE,
+  CHAIN_RETENTION_NOTE,
   estimateSnapshots,
-  physicalRetentionSentence,
+  chainRetentionSentence,
   retentionCounts,
   retentionSentence,
   timelineMarks,
@@ -114,16 +114,16 @@ describe("timelineMarks", () => {
 
 describe("物理增量：保留说明不估算固定快照数", () => {
   it("7 天、30 天仍按时间窗口说", () => {
-    expect(physicalRetentionSentence(rule("7d"))).toBe("最近 7 天的全部备份");
-    expect(physicalRetentionSentence(rule("30d"))).toBe("最近 30 天的全部备份");
+    expect(chainRetentionSentence(rule("7d"))).toBe("最近 7 天的全部备份");
+    expect(chainRetentionSentence(rule("30d"))).toBe("最近 30 天的全部备份");
   });
 
   it("长期和自定义只给最早保留到的时刻，不给快照数", () => {
-    expect(physicalRetentionSentence(rule("long"))).toBe("长期，最早 6 个月前");
-    expect(physicalRetentionSentence(rule("custom", 14, 8))).toBe("自定义规则，最早 8 周前");
+    expect(chainRetentionSentence(rule("long"))).toBe("长期，最早 6 个月前");
+    expect(chainRetentionSentence(rule("custom", 14, 8))).toBe("自定义规则，最早 8 周前");
   });
 
   it("祖先依赖的提示文案固定", () => {
-    expect(PHYSICAL_RETENTION_NOTE).toBe("实际保留快照数会包含被增量依赖的祖先快照");
+    expect(CHAIN_RETENTION_NOTE).toBe("实际保留快照数会包含被增量依赖的祖先快照");
   });
 });

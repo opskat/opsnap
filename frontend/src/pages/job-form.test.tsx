@@ -94,7 +94,7 @@ const PG = {
   databases: ["superdog"],
   advanced: { ...JOB.advanced, full_interval_days: 7 },
 };
-const PG_PHYSICAL = { ...PG, backup_mode: "physical" };
+const PG_PHYSICAL = { ...PG, backup_mode: "incremental" };
 const TEST_WARN = {
   ok: true,
   checks: [
@@ -890,7 +890,7 @@ describe("PostgreSQL 备份方式", () => {
     expect(text(row("来源"))).toContain("superdog");
     const reads = m.find("POST", "/jobs/databases").length;
 
-    await user.click(within(modes).getByRole("radio", { name: "物理增量（整集群）" }));
+    await user.click(within(modes).getByRole("radio", { name: "增量（整集群）" }));
     expect(screen.queryByRole("group", { name: "库" })).not.toBeInTheDocument();
     expect(screen.getByText("备份整个 PostgreSQL 集群，不能选择单个数据库。")).toBeInTheDocument();
     expect(text(row("来源"))).toContain("整个集群");
@@ -937,11 +937,11 @@ describe("PostgreSQL 备份方式", () => {
     await user.click(screen.getByRole("button", { name: "测试连接" }));
     await screen.findByText("全部通过");
     // 连接测试也要带当前（未保存）的备份方式，后端据此做物理前置检查
-    expect(m.find("POST", "/jobs/test")[0].body).toMatchObject({ backup_mode: "physical" });
+    expect(m.find("POST", "/jobs/test")[0].body).toMatchObject({ backup_mode: "incremental" });
     await user.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(m.find("PUT", "/jobs/5")).toHaveLength(1));
     expect(m.find("PUT", "/jobs/5")[0].body).toMatchObject({
-      backup_mode: "physical",
+      backup_mode: "incremental",
       databases: [],
       advanced: { full_interval_days: 0, extra_args: [] },
     });

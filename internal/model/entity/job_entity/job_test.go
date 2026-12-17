@@ -60,10 +60,10 @@ func TestValidateRejectsWhatDumpRejects(t *testing.T) {
 	assert.Contains(t, fields(j), "databases")
 }
 
-func TestValidatePostgresPhysicalMode(t *testing.T) {
+func TestValidateIncrementalMode(t *testing.T) {
 	validBase := func() *Job {
 		return &Job{
-			Name: "pg", SourceType: SourcePostgres, BackupMode: BackupModePhysical,
+			Name: "pg", SourceType: SourcePostgres, BackupMode: BackupModeIncremental,
 			ConnMode: ConnDirect, DBHost: "10.0.0.5", DBPort: 5432, DBUser: "backup",
 			RepoID: 1, ScheduleKind: "daily", ScheduleTime: "03:00",
 			RetentionPreset: "7d", TimeoutSec: DefaultTimeoutSec, Compression: CompressionAuto,
@@ -71,32 +71,34 @@ func TestValidatePostgresPhysicalMode(t *testing.T) {
 		}
 	}
 
-	t.Run("PostgreSQL 物理模式不需要库列表，也不校验保留的附加参数", func(t *testing.T) {
+	t.Run("增量模式不需要库列表，也不校验保留的附加参数", func(t *testing.T) {
 		j := validBase()
 		j.Databases = nil
 		j.AllDatabases = false
 		j.ExtraArgs = []string{"--bad\narg"}
-		assert.True(t, j.IsPhysical())
+		assert.True(t, j.IsIncremental())
+		assert.Equal(t, "pg-physical", j.IncrementalEngine())
 		assert.Empty(t, j.ValidateConfig())
 	})
 
-	t.Run("非 PostgreSQL 任务不允许物理模式", func(t *testing.T) {
+	t.Run("没有登记增量引擎的数据源不允许增量模式", func(t *testing.T) {
 		for _, src := range []string{SourceMySQL, SourceRedis, SourceMongoDB, SourceFiles} {
 			j := validBase()
 			j.SourceType = src
-			j.BackupMode = BackupModePhysical
+			j.BackupMode = BackupModeIncremental
 			if src == SourceFiles {
 				j.ServerID = 1
 				j.Paths = []string{"/data"}
 			}
-			assert.False(t, j.IsPhysical(), src)
+			assert.False(t, j.IsIncremental(), src)
+			assert.Empty(t, j.IncrementalEngine(), src)
 			assert.True(t, j.ValidateConfig().Has("backup_mode"), src)
 		}
 	})
 
 	t.Run("非法的备份方式值归到 backup_mode", func(t *testing.T) {
 		j := validBase()
-		j.BackupMode = "incremental"
+		j.BackupMode = "physical-unknown"
 		assert.True(t, j.ValidateConfig().Has("backup_mode"))
 	})
 
@@ -114,19 +116,19 @@ func TestValidatePostgresPhysicalMode(t *testing.T) {
 	})
 }
 
-func TestJobPGManifestEncodeDecode(t *testing.T) {
+func TestJobBackupStateEncodeDecode(t *testing.T) {
 	s, err := secret.New("manifest-test-master-key")
 	require.NoError(t, err)
 	secret.SetDefault(s)
 	t.Cleanup(func() { secret.SetDefault(nil) })
 
 	raw := []byte(`{"PostgreSQL-Backup-Manifest-Version":2,"Files":[{"Path":"PG_VERSION","Size":3}]}`)
-	m := &JobPGManifest{JobID: 1, SnapshotID: "snap-1", ChainID: "chain-1", Seq: 1, SystemID: "sys-1", PGMajor: 18}
-	require.NoError(t, m.SetManifest(raw))
-	assert.NotEmpty(t, m.ManifestEnc)
-	assert.NotContains(t, m.ManifestEnc, "PG_VERSION", "清单应经过压缩和加密，不存明文")
+	m := &JobBackupState{JobID: 1, Engine: "pg-physical", RunID: 1}
+	require.NoError(t, m.SetState(raw))
+	assert.NotEmpty(t, m.StateEnc)
+	assert.NotContains(t, m.StateEnc, "PG_VERSION", "状态应经过压缩和加密，不存明文")
 
-	got, err := m.DecodeManifest()
+	got, err := m.DecodeState()
 	require.NoError(t, err)
 	assert.Equal(t, raw, got)
 
@@ -134,6 +136,6 @@ func TestJobPGManifestEncodeDecode(t *testing.T) {
 	other, err := secret.New("other-master-key")
 	require.NoError(t, err)
 	secret.SetDefault(other)
-	_, err = m.DecodeManifest()
+	_, err = m.DecodeState()
 	assert.Error(t, err)
 }

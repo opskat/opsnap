@@ -13,7 +13,7 @@ import {
   fieldErrorsOf,
   formFromItem,
   formSignature,
-  isPhysical,
+  isIncremental,
   scheduleIntervalMs,
   type FieldErrors,
   type JobForm,
@@ -94,7 +94,7 @@ function JobFormBody({ jobId, data }: { jobId: number; data: Loaded }) {
   const next = useNextRuns(form.schedule);
   const interval = scheduleIntervalMs(form.schedule, next.times ?? []);
   // 物理增量不估算固定快照数：实际数量包含被增量依赖的祖先快照
-  const estimate = isPhysical(form) ? null : estimateSnapshots(form.retention, interval, wallClock(now));
+  const estimate = isIncremental(form) ? null : estimateSnapshots(form.retention, interval, wallClock(now));
 
   /** 改动表单：同时清掉这些字段已有的错误 */
   function set(patch: Partial<JobForm>) {

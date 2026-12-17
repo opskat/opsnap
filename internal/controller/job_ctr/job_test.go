@@ -305,13 +305,13 @@ func TestJobControllerPostgresPhysical(t *testing.T) {
 	// 切换物理模式并显式传 full_interval_days=0，保留原库列表与附加参数
 	zero := 0
 	pgPhys := pgIn
-	pgPhys.BackupMode = jobapi.BackupModePhysical
+	pgPhys.BackupMode = jobapi.BackupModeIncremental
 	pgPhys.Databases = nil
 	pgPhys.Advanced.ExtraArgs = nil
 	pgPhys.Advanced.FullIntervalDays = &zero
 	upd := &jobapi.UpdateResponse{}
 	require.NoError(t, testMux.Do(ctx, jobapi.NewUpdateRequest(created.ID, &pgPhys), upd))
-	assert.Equal(t, jobapi.BackupModePhysical, upd.BackupMode)
+	assert.Equal(t, jobapi.BackupModeIncremental, upd.BackupMode)
 	require.NotNil(t, upd.Advanced.FullIntervalDays)
 	assert.Equal(t, 0, *upd.Advanced.FullIntervalDays)
 	assert.Equal(t, []string{"app"}, upd.Databases)
@@ -334,7 +334,7 @@ func TestJobControllerPostgresPhysical(t *testing.T) {
 
 	// 非 PostgreSQL 提交 physical 报 11401 [backup_mode]
 	badMode := base
-	badMode.BackupMode = jobapi.BackupModePhysical
+	badMode.BackupMode = jobapi.BackupModeIncremental
 	err := testMux.Do(ctx, jobapi.NewCreateRequest(&badMode), &jobapi.CreateResponse{})
 	var he *httputils.Error
 	require.ErrorAs(t, err, &he)

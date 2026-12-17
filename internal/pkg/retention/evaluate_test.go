@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/opskat/opsnap/internal/pkg/pgphysical"
+	"github.com/opskat/opsnap/internal/pkg/chain"
 )
 
 func mustLoc(t *testing.T, name string) *time.Location {
@@ -22,17 +22,17 @@ func makeSnapID(n int) string {
 	return fmt.Sprintf("%064x", n)
 }
 
-func physTags(meta pgphysical.Meta, extra ...string) []string {
-	tags := append([]string{"job:1"}, pgphysical.FormatTags(meta)...)
+func physTags(node chain.Node, extra ...string) []string {
+	tags := append([]string{"job:1"}, chain.FormatTags(node)...)
 	return append(tags, extra...)
 }
 
-func physSnap(id string, at time.Time, runID int64, meta pgphysical.Meta) SnapshotInput {
+func physSnap(id string, at time.Time, runID int64, node chain.Node) SnapshotInput {
 	return SnapshotInput{
 		ID:    id,
 		Time:  at,
-		Paths: []string{"/" + pgphysical.SnapshotPath},
-		Tags:  physTags(meta, fmt.Sprintf("run:%d", runID)),
+		Paths: []string{"/postgres/physical.tar"},
+		Tags:  physTags(node, fmt.Sprintf("run:%d", runID)),
 		RunID: runID,
 	}
 }
@@ -110,8 +110,8 @@ func TestEvaluateWindowAnchorAndPause(t *testing.T) {
 		base := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
 		oldLogical := logicalSnap(makeSnapID(1), base.AddDate(0, 0, -31), 1, "/postgres/app.dump")
 		midLogical := logicalSnap(makeSnapID(2), base.AddDate(0, 0, -15), 2, "/postgres/app.dump")
-		newPhys := physSnap(makeSnapID(3), base, 3, pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "12345", PGMajor: 18,
+		newPhys := physSnap(makeSnapID(3), base, 3, chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "12345/18",
 		})
 
 		dec, err := Evaluate(Policy{Preset: Preset30Days}, []SnapshotInput{oldLogical, midLogical, newPhys}, time.UTC)
@@ -251,11 +251,11 @@ func TestEvaluateMixedTaskSharedSlots(t *testing.T) {
 			ID: makeSnapID(4), Time: base.AddDate(0, 0, -2).Add(10 * time.Second),
 			Paths: []string{"/postgres/db2.dump"}, Tags: []string{"job:1", "run:2"},
 		}
-		p1 := physSnap(makeSnapID(5), base.AddDate(0, 0, -1), 3, pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+		p1 := physSnap(makeSnapID(5), base.AddDate(0, 0, -1), 3, chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 		})
-		p2 := physSnap(makeSnapID(6), base, 4, pgphysical.Meta{
-			Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: makeSnapID(5), SystemID: "123", PGMajor: 18,
+		p2 := physSnap(makeSnapID(6), base, 4, chain.Node{Engine: "pg-physical",
+			Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: makeSnapID(5), Identity: "123/18",
 		})
 
 		// 保留 3 天：p2(Day0)、p1(Day-1)、逻辑运行 2(Day-2 整组保留)，淘汰逻辑运行 1(Day-3 整组淘汰)
@@ -283,8 +283,8 @@ func TestEvaluateMixedTaskSharedSlots(t *testing.T) {
 		// 逻辑运行 10 跨上海午夜：db1 在 12-14 23:59:50，db2 在 12-15 00:00:10
 		r10a := logicalSnap(makeSnapID(10), time.Date(2026, 12, 14, 23, 59, 50, 0, shanghai), 10, "/postgres/db1.dump")
 		r10b := logicalSnap(makeSnapID(11), time.Date(2026, 12, 15, 0, 0, 10, 0, shanghai), 10, "/postgres/db2.dump")
-		p1 := physSnap(makeSnapID(12), time.Date(2026, 12, 16, 3, 0, 0, 0, shanghai), 11, pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+		p1 := physSnap(makeSnapID(12), time.Date(2026, 12, 16, 3, 0, 0, 0, shanghai), 11, chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 		})
 
 		dec, err := Evaluate(Policy{Preset: PresetCustom, Days: 2}, []SnapshotInput{r10a, r10b, p1}, shanghai)
@@ -299,8 +299,8 @@ func TestEvaluateMixedTaskSharedSlots(t *testing.T) {
 
 	t.Run("混合任务中缺少 RunID 的历史逻辑快照也能被自然淘汰", func(t *testing.T) {
 		legacy := logicalSnap(makeSnapID(1), base.AddDate(0, 0, -10), 0, "/postgres/legacy.dump")
-		p1 := physSnap(makeSnapID(2), base, 2, pgphysical.Meta{
-			Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+		p1 := physSnap(makeSnapID(2), base, 2, chain.Node{Engine: "pg-physical",
+			Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 		})
 
 		dec, err := Evaluate(Policy{Preset: PresetCustom, Days: 1}, []SnapshotInput{legacy, p1}, time.UTC)
@@ -318,14 +318,14 @@ func TestEvaluatePhysicalAncestorClosure(t *testing.T) {
 		inc2ID := makeSnapID(2)
 		inc3ID := makeSnapID(3)
 		snaps := []SnapshotInput{
-			physSnap(fullID, base.AddDate(0, 0, -20), 1, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(fullID, base.AddDate(0, 0, -20), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
-			physSnap(inc2ID, base.AddDate(0, 0, -10), 2, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, SystemID: "123", PGMajor: 18,
+			physSnap(inc2ID, base.AddDate(0, 0, -10), 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, Identity: "123/18",
 			}),
-			physSnap(inc3ID, base, 3, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 3, ParentID: inc2ID, SystemID: "123", PGMajor: 18,
+			physSnap(inc3ID, base, 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 3, ParentID: inc2ID, Identity: "123/18",
 			}),
 		}
 
@@ -350,14 +350,14 @@ func TestEvaluatePhysicalAncestorClosure(t *testing.T) {
 		inc2ID := makeSnapID(2)
 		inc3ID := makeSnapID(3)
 		snaps := []SnapshotInput{
-			physSnap(fullID, time.Date(2026, 10, 15, 3, 0, 0, 0, time.UTC), 1, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(fullID, time.Date(2026, 10, 15, 3, 0, 0, 0, time.UTC), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
-			physSnap(inc2ID, time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC), 2, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, SystemID: "123", PGMajor: 18,
+			physSnap(inc2ID, time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC), 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, Identity: "123/18",
 			}),
-			physSnap(inc3ID, time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC), 3, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 3, ParentID: inc2ID, SystemID: "123", PGMajor: 18,
+			physSnap(inc3ID, time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC), 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 3, ParentID: inc2ID, Identity: "123/18",
 			}),
 		}
 
@@ -376,14 +376,14 @@ func TestEvaluatePhysicalAncestorClosure(t *testing.T) {
 		c1Inc := makeSnapID(2)
 		c2Full := makeSnapID(3)
 		snaps := []SnapshotInput{
-			physSnap(c1Full, base.AddDate(0, 0, -20), 1, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(c1Full, base.AddDate(0, 0, -20), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
-			physSnap(c1Inc, base.AddDate(0, 0, -15), 2, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: c1Full, SystemID: "123", PGMajor: 18,
+			physSnap(c1Inc, base.AddDate(0, 0, -15), 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: c1Full, Identity: "123/18",
 			}),
-			physSnap(c2Full, base, 3, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c2", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(c2Full, base, 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c2", Seq: 1, Identity: "123/18",
 			}),
 		}
 
@@ -398,14 +398,14 @@ func TestEvaluatePhysicalAncestorClosure(t *testing.T) {
 		branchOld := makeSnapID(2)
 		branchKeep := makeSnapID(3)
 		snaps := []SnapshotInput{
-			physSnap(fullID, base.AddDate(0, 0, -20), 1, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(fullID, base.AddDate(0, 0, -20), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
-			physSnap(branchOld, base.AddDate(0, 0, -15), 2, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, SystemID: "123", PGMajor: 18,
+			physSnap(branchOld, base.AddDate(0, 0, -15), 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, Identity: "123/18",
 			}),
-			physSnap(branchKeep, base, 3, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, SystemID: "123", PGMajor: 18,
+			physSnap(branchKeep, base, 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, Identity: "123/18",
 			}),
 		}
 
@@ -423,11 +423,11 @@ func TestEvaluatePhysicalAncestorClosure(t *testing.T) {
 		pInc := makeSnapID(2)
 		lNew := makeSnapID(3)
 		snaps := []SnapshotInput{
-			physSnap(pFull, base.AddDate(0, 0, -15), 1, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(pFull, base.AddDate(0, 0, -15), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
-			physSnap(pInc, base.AddDate(0, 0, -3), 2, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: pFull, SystemID: "123", PGMajor: 18,
+			physSnap(pInc, base.AddDate(0, 0, -3), 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: pFull, Identity: "123/18",
 			}),
 			logicalSnap(lNew, base, 3, "/postgres/app.dump"),
 		}
@@ -447,11 +447,11 @@ func TestEvaluatePhysicalAncestorClosure(t *testing.T) {
 		inc2 := makeSnapID(2)
 		inc3 := makeSnapID(3)
 		snaps := []SnapshotInput{
-			physSnap(inc2, base.AddDate(0, 0, -10), 2, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: missingFull, SystemID: "123", PGMajor: 18,
+			physSnap(inc2, base.AddDate(0, 0, -10), 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: missingFull, Identity: "123/18",
 			}),
-			physSnap(inc3, base, 3, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 3, ParentID: inc2, SystemID: "123", PGMajor: 18,
+			physSnap(inc3, base, 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 3, ParentID: inc2, Identity: "123/18",
 			}),
 		}
 
@@ -479,25 +479,25 @@ func TestEvaluateUndecidableMetadataProtection(t *testing.T) {
 		oldLogical := makeSnapID(6)
 
 		snaps := []SnapshotInput{
-			physSnap(c1Full, base.AddDate(0, 0, -25), 1, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(c1Full, base.AddDate(0, 0, -25), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
 			{
 				ID:    c1Bad,
 				Time:  base.AddDate(0, 0, -20),
-				Paths: []string{"/" + pgphysical.SnapshotPath},
+				Paths: []string{"/postgres/physical.tar"},
 				// 合法链标识 c1，但缺少父快照指针
-				Tags:  []string{"job:1", "run:2", pgphysical.TagMode, "pg-kind:inc", "pg-chain:c1", "pg-seq:2", "pg-sysid:123", "pg-major:18"},
+				Tags:  []string{"job:1", "run:2", "mode:pg-physical", "kind:inc", "chain:c1", "seq:2", "identity:123/18"},
 				RunID: 2,
 			},
-			physSnap(c1Later, base.AddDate(0, 0, -15), 3, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 3, ParentID: c1Bad, SystemID: "123", PGMajor: 18,
+			physSnap(c1Later, base.AddDate(0, 0, -15), 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 3, ParentID: c1Bad, Identity: "123/18",
 			}),
-			physSnap(c2Old, base.AddDate(0, 0, -22), 4, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c2", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(c2Old, base.AddDate(0, 0, -22), 4, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c2", Seq: 1, Identity: "123/18",
 			}),
-			physSnap(c3New, base, 5, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c3", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(c3New, base, 5, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c3", Seq: 1, Identity: "123/18",
 			}),
 			logicalSnap(oldLogical, base.AddDate(0, 0, -30), 6, "/postgres/app.dump"),
 		}
@@ -518,18 +518,19 @@ func TestEvaluateUndecidableMetadataProtection(t *testing.T) {
 		oldLogical := makeSnapID(4)
 
 		snaps := []SnapshotInput{
-			physSnap(c1Old, base.AddDate(0, 0, -25), 1, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(c1Old, base.AddDate(0, 0, -25), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
 			{
 				ID:    badNoChain,
 				Time:  base.AddDate(0, 0, -15),
-				Paths: []string{"/" + pgphysical.SnapshotPath},
-				Tags:  []string{"job:1", "run:2", pgphysical.TagMode},
+				Paths: []string{"/postgres/physical.tar"},
+				// 有 mode 与其他链字段，但链标识无法解析
+				Tags:  []string{"job:1", "run:2", "mode:pg-physical", "kind:full", "chain:", "seq:1", "identity:123/18"},
 				RunID: 2,
 			},
-			physSnap(c2New, base, 3, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c2", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(c2New, base, 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c2", Seq: 1, Identity: "123/18",
 			}),
 			logicalSnap(oldLogical, base.AddDate(0, 0, -30), 4, "/postgres/app.dump"),
 		}
@@ -548,8 +549,9 @@ func TestEvaluateUndecidableMetadataProtection(t *testing.T) {
 			{
 				ID:    badNew,
 				Time:  base,
-				Paths: []string{"/" + pgphysical.SnapshotPath},
-				Tags:  []string{"job:1", "run:1", pgphysical.TagMode},
+				Paths: []string{"/postgres/physical.tar"},
+				// 链标识含非法字符
+				Tags:  []string{"job:1", "run:1", "mode:pg-physical", "kind:full", "chain:../bad", "seq:1", "identity:123/18"},
 				RunID: 1,
 			},
 		}
@@ -566,11 +568,11 @@ func TestEvaluateUndecidableMetadataProtection(t *testing.T) {
 		idA := makeSnapID(1)
 		idB := makeSnapID(2)
 		snaps := []SnapshotInput{
-			physSnap(idA, base.AddDate(0, 0, -10), 1, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: idB, SystemID: "123", PGMajor: 18,
+			physSnap(idA, base.AddDate(0, 0, -10), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: idB, Identity: "123/18",
 			}),
-			physSnap(idB, base, 2, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 3, ParentID: idA, SystemID: "123", PGMajor: 18,
+			physSnap(idB, base, 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 3, ParentID: idA, Identity: "123/18",
 			}),
 		}
 
@@ -589,14 +591,14 @@ func TestEvaluateUndecidableMetadataProtection(t *testing.T) {
 
 		snaps := []SnapshotInput{
 			logicalSnap(logID, base.AddDate(0, 0, -20), 1, "/postgres/app.dump"),
-			physSnap(c1Full, base.AddDate(0, 0, -20), 2, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(c1Full, base.AddDate(0, 0, -20), 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
-			physSnap(c2IncWrongChain, base.AddDate(0, 0, -1), 3, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c2", Seq: 2, ParentID: c1Full, SystemID: "123", PGMajor: 18,
+			physSnap(c2IncWrongChain, base.AddDate(0, 0, -1), 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c2", Seq: 2, ParentID: c1Full, Identity: "123/18",
 			}),
-			physSnap(c1IncPointsLogical, base, 4, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: logID, SystemID: "123", PGMajor: 18,
+			physSnap(c1IncPointsLogical, base, 4, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: logID, Identity: "123/18",
 			}),
 		}
 
@@ -613,17 +615,17 @@ func TestEvaluateUndecidableMetadataProtection(t *testing.T) {
 		inc3ID := makeSnapID(3)
 		inc4ID := makeSnapID(4)
 		snaps := []SnapshotInput{
-			physSnap(fullID, base.AddDate(0, 0, -20), 1, pgphysical.Meta{
-				Kind: pgphysical.KindFull, ChainID: "c1", Seq: 1, SystemID: "123", PGMajor: 18,
+			physSnap(fullID, base.AddDate(0, 0, -20), 1, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123/18",
 			}),
-			physSnap(inc4ID, base, 4, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 4, ParentID: inc3ID, SystemID: "123", PGMajor: 18,
+			physSnap(inc4ID, base, 4, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 4, ParentID: inc3ID, Identity: "123/18",
 			}),
-			physSnap(inc2ID, base.AddDate(0, 0, -10), 2, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, SystemID: "123", PGMajor: 18,
+			physSnap(inc2ID, base.AddDate(0, 0, -10), 2, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: fullID, Identity: "123/18",
 			}),
-			physSnap(inc3ID, base.AddDate(0, 0, -2), 3, pgphysical.Meta{
-				Kind: pgphysical.KindInc, ChainID: "c1", Seq: 3, ParentID: inc2ID, SystemID: "123", PGMajor: 18,
+			physSnap(inc3ID, base.AddDate(0, 0, -2), 3, chain.Node{Engine: "pg-physical",
+				Kind: chain.KindInc, ChainID: "c1", Seq: 3, ParentID: inc2ID, Identity: "123/18",
 			}),
 		}
 		origOrder := []string{snaps[0].ID, snaps[1].ID, snaps[2].ID, snaps[3].ID}

@@ -101,12 +101,12 @@ const (
 
 // 快照相关错误码
 const (
-	SnapshotNotFound          = iota + 11600 // 快照不存在，或不属于这个任务
-	SnapshotPathNotFound                     // 快照里没有这个路径，或没有选择路径
-	SnapshotRepoLocked                       // 仓库被其他进程锁住
-	SnapshotReadFailed                       // 读取仓库失败（带 restic 输出）
-	SnapshotNotDatabase                      // 这个任务不是数据库任务，没有导出文件
-	SnapshotPhysicalNoExports                // 物理快照不支持按库导出，需按物理链恢复步骤逐个下载
+	SnapshotNotFound       = iota + 11600 // 快照不存在，或不属于这个任务
+	SnapshotPathNotFound                  // 快照里没有这个路径，或没有选择路径
+	SnapshotRepoLocked                    // 仓库被其他进程锁住
+	SnapshotReadFailed                    // 读取仓库失败（带 restic 输出）
+	SnapshotNotDatabase                   // 这个任务不是数据库任务，没有导出文件
+	SnapshotChainNoExports                // 增量快照不支持按库导出，需按恢复链逐个下载
 )
 
 // 概览相关错误码

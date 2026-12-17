@@ -4,14 +4,15 @@ import { AlertTriangle, ChevronRight, Download, File, Folder, FolderOpen } from 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { CodeBlock, Mono, Sheet, Skeleton } from "@/components/bits";
-import { api, errorMessage, type SnapshotEntry, type SnapshotItem, type SnapshotPhysicalNode } from "@/lib/api";
+import { api, errorMessage, type SnapshotEntry, type SnapshotItem, type SnapshotChainNode } from "@/lib/api";
 import { downloadUrl } from "@/lib/download";
 import { fmtBytes } from "@/lib/format";
 import {
   chainLabel,
   fileSuffix,
   fmtSnapshotTime,
-  physicalKindLabel,
+  chainKindLabel,
+  engineLabel,
   pickedSummary,
   rootPath,
   withoutDescendants,
@@ -335,7 +336,7 @@ export function ExportsPanel({ jobId, snapshot }: { jobId: number; snapshot: Sna
 // ---------------------------------------------------------------- 物理快照
 
 /** 恢复链上的一个节点：序号、类型、时间、短 ID、归档大小与单节点下载入口 */
-function ChainRow({ node, busy, onDownload }: { node: SnapshotPhysicalNode; busy: boolean; onDownload: () => void }) {
+function ChainRow({ node, busy, onDownload }: { node: SnapshotChainNode; busy: boolean; onDownload: () => void }) {
   return (
     <li className="flex flex-wrap items-center gap-3 px-5 py-3">
       <span className="w-14 text-xs text-ink-3 num">{node.seq > 0 ? `第 ${node.seq} 个` : "序号未知"}</span>
@@ -345,7 +346,7 @@ function ChainRow({ node, busy, onDownload }: { node: SnapshotPhysicalNode; busy
           node.kind === "full" ? "bg-brand-wash text-brand" : "bg-sunken text-ink-2"
         )}
       >
-        {physicalKindLabel(node)}
+        {chainKindLabel(node)}
       </span>
       <span className="text-[13px] num">{fmtSnapshotTime(node.time)}</span>
       <Mono className="text-xs text-ink-3">{node.short_id}</Mono>
@@ -363,15 +364,21 @@ function ChainRow({ node, busy, onDownload }: { node: SnapshotPhysicalNode; busy
   );
 }
 
-const PHYSICAL_JOB_HINT =
+const CHAIN_JOB_HINT =
   "opsnap 不会写回线上数据库；请在与备份相同主版本的环境中按步骤操作，地址、路径和端口按目标环境替换。";
 
+/** 各引擎恢复步骤的标题；未登记的引擎退回通用标题 */
+const CHAIN_RESTORE_TITLE: Record<string, string> = { "pg-physical": "恢复到临时 PostgreSQL 实例" };
+function engineRestoreTitle(engine: string): string {
+  return CHAIN_RESTORE_TITLE[engine] ?? "恢复步骤";
+}
+
 /**
- * 物理快照：恢复时间点、有序恢复链（逐节点下载）与可复制的 pg_combinebackup 步骤。
+ * 增量快照：恢复时间点、有序恢复链（逐节点下载）与引擎生成的可复制恢复步骤。
  * 链不完整时不给出完整恢复步骤，只保留现存节点的抢救下载，并说明缺失环节。
  */
-export function PhysicalPanel({ jobId, snapshot }: { jobId: number; snapshot: SnapshotItem }) {
-  const info = snapshot.physical;
+export function ChainPanel({ jobId, snapshot }: { jobId: number; snapshot: SnapshotItem }) {
+  const info = snapshot.chain;
   const dl = useDownload(jobId);
   if (!info) return null;
   const broken = !info.recoverable;
@@ -382,9 +389,9 @@ export function PhysicalPanel({ jobId, snapshot }: { jobId: number; snapshot: Sn
         <span className="flex flex-wrap items-center gap-2">
           <span className="text-ink-2">恢复时间点</span>
           <span className="font-medium num">{fmtSnapshotTime(restoreTime)}</span>
-          <span className="rounded bg-sunken px-1.5 py-0.5 text-[11px] text-ink-2">{physicalKindLabel(info)}</span>
+          <span className="rounded bg-sunken px-1.5 py-0.5 text-[11px] text-ink-2">{chainKindLabel(info)}</span>
           <span className="text-[11px] text-ink-3">{chainLabel(info)}</span>
-          {info.pg_major > 0 && <span className="text-[11px] text-ink-3">PostgreSQL {info.pg_major}</span>}
+          {info.engine && <span className="text-[11px] text-ink-3">{engineLabel(info.engine)}</span>}
         </span>
         <Mono className="text-xs text-ink-3">{snapshot.short_id}</Mono>
       </div>
@@ -414,8 +421,8 @@ export function PhysicalPanel({ jobId, snapshot }: { jobId: number; snapshot: Sn
       <DownloadError message={dl.error} />
       {!broken && info.restore_command && (
         <div className="flex flex-col gap-3 border-t border-line bg-sunken/50 p-5">
-          <CodeBlock title="恢复到临时 PostgreSQL 实例" text={info.restore_command} />
-          <p className="text-xs text-ink-2">{PHYSICAL_JOB_HINT}</p>
+          <CodeBlock title={engineRestoreTitle(info.engine)} text={info.restore_command} />
+          <p className="text-xs text-ink-2">{CHAIN_JOB_HINT}</p>
         </div>
       )}
     </Sheet>

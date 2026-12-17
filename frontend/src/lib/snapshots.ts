@@ -1,5 +1,5 @@
 // 快照页的辅助函数。纯函数，不依赖界面。
-import type { SnapshotEntry, SnapshotItem, SnapshotList, SnapshotPhysical, SnapshotReason } from "./api";
+import type { SnapshotEntry, SnapshotItem, SnapshotList, SnapshotChain, SnapshotReason } from "./api";
 
 export const REASON_LABEL: Record<SnapshotReason, string> = {
   last: "最近",
@@ -9,27 +9,33 @@ export const REASON_LABEL: Record<SnapshotReason, string> = {
   dependency: "被后续增量依赖",
 };
 
-const PHYSICAL_KIND_LABEL: Record<string, string> = { full: "全量", inc: "增量" };
+const CHAIN_KIND_LABEL: Record<string, string> = { full: "全量", inc: "增量" };
 
-/** 物理快照按单个快照自身的标签判定，不能按任务当前的备份方式一刀切 */
-export function isPhysicalSnapshot(snap: Pick<SnapshotItem, "physical">): snap is { physical: SnapshotPhysical } {
-  return !!snap.physical;
+/** 增量引擎的展示名；未登记的引擎（例如升级后端后新接入的引擎）直接显示引擎名 */
+export const CHAIN_ENGINE_LABEL: Record<string, string> = { "pg-physical": "PostgreSQL" };
+export function engineLabel(engine: string): string {
+  return CHAIN_ENGINE_LABEL[engine] ?? engine;
 }
 
-/** 物理快照的备份类型文字；元数据损坏无法判定时为「类型未知」 */
-export function physicalKindLabel(p: Pick<SnapshotPhysical, "kind">): string {
-  return PHYSICAL_KIND_LABEL[p.kind] ?? "类型未知";
+/** 增量快照按单个快照自身的标签判定，不能按任务当前的备份方式一刀切 */
+export function isChainSnapshot(snap: Pick<SnapshotItem, "chain">): snap is { chain: SnapshotChain } {
+  return !!snap.chain;
 }
 
-/** 物理快照的所属链与链内位置，例如「链 ch-… · 第 2 个」 */
-export function chainLabel(p: Pick<SnapshotPhysical, "chain_id" | "seq">): string {
+/** 增量快照的备份类型文字；元数据损坏无法判定时为「类型未知」 */
+export function chainKindLabel(p: Pick<SnapshotChain, "kind">): string {
+  return CHAIN_KIND_LABEL[p.kind] ?? "类型未知";
+}
+
+/** 增量快照的所属链与链内位置，例如「链 ch-… · 第 2 个」 */
+export function chainLabel(p: Pick<SnapshotChain, "chain_id" | "seq">): string {
   const chain = p.chain_id ? `链 ${p.chain_id}` : "链未知";
   return p.seq > 0 ? `${chain} · 第 ${p.seq} 个` : chain;
 }
 
-/** 物理模式且全量间隔为 0 的任务要持续提醒不会自动做全量 */
+/** 增量模式且全量间隔为 0 的任务要持续提醒不会自动做全量 */
 export function noFullIntervalWarning(list: Pick<SnapshotList, "backup_mode" | "full_interval_days">): boolean {
-  return list.backup_mode === "physical" && list.full_interval_days === 0;
+  return list.backup_mode === "incremental" && list.full_interval_days === 0;
 }
 
 /** 新增量相对最大值的百分比（0-100）。未知（负数）和 0 不画条；有数据时至少露出 2% */

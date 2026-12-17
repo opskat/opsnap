@@ -8,7 +8,7 @@ import (
 
 	jobapi "github.com/opskat/opsnap/internal/api/job"
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
-	"github.com/opskat/opsnap/internal/repository/job_repo"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 )
 
 func okPGPhysicalDiagnosis() PGPhysicalDiagnosis {
@@ -51,11 +51,11 @@ func TestPostgresPhysicalConfigAndPreservation(t *testing.T) {
 
 	t.Run("显式传 full_interval_days=0 保留 0，边界外报错", func(t *testing.T) {
 		in := f.postgresInput()
-		in.BackupMode = jobapi.BackupModePhysical
+		in.BackupMode = jobapi.BackupModeIncremental
 		in.Databases = nil
 		in.Advanced.FullIntervalDays = ptr(0)
 		created := f.create(t, in)
-		assert.Equal(t, jobapi.BackupModePhysical, created.BackupMode)
+		assert.Equal(t, jobapi.BackupModeIncremental, created.BackupMode)
 		require.NotNil(t, created.Advanced.FullIntervalDays)
 		assert.Equal(t, 0, *created.Advanced.FullIntervalDays)
 
@@ -76,7 +76,7 @@ func TestPostgresPhysicalConfigAndPreservation(t *testing.T) {
 
 	t.Run("非 PostgreSQL 任务不能选物理模式", func(t *testing.T) {
 		for _, in := range []jobapi.JobInput{f.mysqlInput(), f.filesInput()} {
-			in.BackupMode = jobapi.BackupModePhysical
+			in.BackupMode = jobapi.BackupModeIncremental
 			_, err := f.svc.Create(f.ctx, jobapi.NewCreateRequest(&in))
 			assert.Contains(t, fieldErrors(t, err), "backup_mode", in.SourceType)
 		}
@@ -91,14 +91,14 @@ func TestPostgresPhysicalConfigAndPreservation(t *testing.T) {
 
 		// 切到物理模式，即使前端不再传 databases/all_databases/extra_args，后端也保留原值
 		phys := in
-		phys.BackupMode = jobapi.BackupModePhysical
+		phys.BackupMode = jobapi.BackupModeIncremental
 		phys.Databases = nil
 		phys.AllDatabases = true
 		phys.Advanced.ExtraArgs = []string{"--should-be-ignored"}
 		phys.Advanced.FullIntervalDays = ptr(14)
 		upd, err := f.svc.Update(f.ctx, jobapi.NewUpdateRequest(created.ID, &phys))
 		require.NoError(t, err)
-		assert.Equal(t, jobapi.BackupModePhysical, upd.BackupMode)
+		assert.Equal(t, jobapi.BackupModeIncremental, upd.BackupMode)
 		assert.Equal(t, []string{"app", "orders"}, upd.Databases, "物理模式应保留原库列表")
 		assert.False(t, upd.AllDatabases, "物理模式应保留原全部库开关")
 		assert.Equal(t, []string{"--no-owner", "--verbose"}, upd.Advanced.ExtraArgs, "物理模式应保留原附加参数")
@@ -152,42 +152,41 @@ func TestPostgresPhysicalConfigAndPreservation(t *testing.T) {
 	})
 }
 
-func TestDuplicateAndDeleteWithPGManifest(t *testing.T) {
+func TestDuplicateAndDeleteWithBackupState(t *testing.T) {
 	f := setupJobTest(t)
 	in := f.postgresInput()
-	in.BackupMode = jobapi.BackupModePhysical
+	in.BackupMode = jobapi.BackupModeIncremental
 	in.Advanced.FullIntervalDays = ptr(0)
 	src := f.create(t, in)
 
-	mf := &job_entity.JobPGManifest{
-		JobID: src.ID, SnapshotID: "snap-1", ChainID: "chain-1", Seq: 1,
-		SystemID: "sys-1", PGMajor: 18, ManifestEnc: "cipher-1",
-		Createtime: 100, Updatetime: 100,
+	seedState := func(jobID int64) {
+		st := &job_entity.JobBackupState{JobID: jobID, Engine: "pg-physical", RunID: 100, Createtime: 100, Updatetime: 100}
+		require.NoError(t, st.SetState([]byte(`{"snapshot":"snap-1"}`)))
+		require.NoError(t, backupstate_repo.BackupState().Save(f.ctx, st))
 	}
-	require.NoError(t, job_repo.Job().StagePGManifest(f.ctx, mf))
-	require.NoError(t, job_repo.Job().CommitPGManifest(f.ctx, src.ID, "snap-1", 110))
+	seedState(src.ID)
 
-	// 复制沿用备份方式与全量间隔，不复制本地清单
+	// 复制沿用备份方式与全量间隔，不复制本地引擎状态
 	dup, err := f.svc.Duplicate(f.ctx, src.ID)
 	require.NoError(t, err)
-	assert.Equal(t, jobapi.BackupModePhysical, dup.BackupMode)
+	assert.Equal(t, jobapi.BackupModeIncremental, dup.BackupMode)
 	require.NotNil(t, dup.Advanced.FullIntervalDays)
 	assert.Equal(t, 0, *dup.Advanced.FullIntervalDays)
 
-	dupMF, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, dup.ID)
+	dupSt, err := backupstate_repo.BackupState().Latest(f.ctx, dup.ID)
 	require.NoError(t, err)
-	assert.Nil(t, dupMF, "复制任务不能带原任务的本地备份清单")
+	assert.Nil(t, dupSt, "复制任务不能带原任务的本地增量备份状态")
 
-	// 原任务清单仍在
-	srcMF, err := job_repo.Job().LatestCommittedPGManifest(f.ctx, src.ID)
+	// 原任务状态仍在
+	srcSt, err := backupstate_repo.BackupState().Latest(f.ctx, src.ID)
 	require.NoError(t, err)
-	require.NotNil(t, srcMF)
+	require.NotNil(t, srcSt)
 
-	// 删除原任务一并清理其清单
+	// 删除原任务一并清理其状态
 	require.NoError(t, f.svc.Delete(f.ctx, src.ID))
-	srcMF, err = job_repo.Job().LatestCommittedPGManifest(f.ctx, src.ID)
+	srcSt, err = backupstate_repo.BackupState().Latest(f.ctx, src.ID)
 	require.NoError(t, err)
-	assert.Nil(t, srcMF, "删除任务必须同步清理其本地备份清单")
+	assert.Nil(t, srcSt, "删除任务必须同步清理其本地增量备份状态")
 }
 
 func TestConnectionPostgresPhysical(t *testing.T) {
@@ -195,7 +194,7 @@ func TestConnectionPostgresPhysical(t *testing.T) {
 
 	physInput := func() jobapi.JobInput {
 		in := f.postgresInput()
-		in.BackupMode = jobapi.BackupModePhysical
+		in.BackupMode = jobapi.BackupModeIncremental
 		in.Databases = nil
 		return in
 	}
@@ -315,7 +314,7 @@ func TestConnectionPostgresPhysical(t *testing.T) {
 	t.Run("连接测试提交非法的 backup_mode 直接报字段错误，不发网络请求", func(t *testing.T) {
 		f.tunnel.calls = nil
 		in := f.mysqlInput()
-		in.BackupMode = jobapi.BackupModePhysical
+		in.BackupMode = jobapi.BackupModeIncremental
 		_, err := f.svc.Test(f.ctx, jobapi.NewTestRequest(0, &in))
 		assert.Contains(t, fieldErrors(t, err), "backup_mode")
 		assert.Empty(t, f.tunnel.calls)

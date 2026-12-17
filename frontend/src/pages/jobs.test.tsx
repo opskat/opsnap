@@ -91,7 +91,7 @@ describe("任务列表", () => {
         id: 3,
         name: "superdog 集群",
         source_type: "postgres",
-        backup_mode: "physical",
+        backup_mode: "incremental",
         db_port: 5432,
         databases: ["superdog"],
         all_databases: false,

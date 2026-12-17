@@ -11,6 +11,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 	"github.com/opskat/opsnap/migrations"
 )
 
@@ -131,98 +132,23 @@ func TestMarkForgetPendingOnlySetsAnchorOnce(t *testing.T) {
 	assert.Equal(t, int64(3000), got.ForgetPendingAt)
 }
 
-func TestPGManifestLifecycleAndDeleteCleanup(t *testing.T) {
+func TestDeleteJobCleansBackupState(t *testing.T) {
 	ctx := setupDB(t)
 	repo := NewJob()
-	j1 := newJob(t, ctx, "pg-1")
-	j2 := newJob(t, ctx, "pg-2")
+	states := backupstate_repo.NewBackupState()
+	j1 := newJob(t, ctx, "inc-1")
+	j2 := newJob(t, ctx, "inc-2")
 
-	// 初始没有已提交清单
-	got, err := repo.LatestCommittedPGManifest(ctx, j1.ID)
-	require.NoError(t, err)
-	assert.Nil(t, got)
+	require.NoError(t, states.Save(ctx, &job_entity.JobBackupState{JobID: j1.ID, Engine: "pg-physical", RunID: 1, StateEnc: "enc-1"}))
+	require.NoError(t, states.Save(ctx, &job_entity.JobBackupState{JobID: j2.ID, Engine: "pg-physical", RunID: 2, StateEnc: "enc-2"}))
 
-	// 暂存清单不会作为已提交清单返回
-	m1 := &job_entity.JobPGManifest{
-		JobID: j1.ID, SnapshotID: "snap-1", ChainID: "chain-a", Seq: 1,
-		SystemID: "sys-1", PGMajor: 18, ManifestEnc: "enc-1",
-		Createtime: 100, Updatetime: 100,
-	}
-	require.NoError(t, repo.StagePGManifest(ctx, m1))
-	got, err = repo.LatestCommittedPGManifest(ctx, j1.ID)
-	require.NoError(t, err)
-	assert.Nil(t, got, "未提交的暂存清单不应被 LatestCommittedPGManifest 返回")
-
-	// 提交 snap-1 后成为最新已提交清单
-	require.NoError(t, repo.CommitPGManifest(ctx, j1.ID, "snap-1", 110))
-	got, err = repo.LatestCommittedPGManifest(ctx, j1.ID)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, "snap-1", got.SnapshotID)
-	assert.Equal(t, "enc-1", got.ManifestEnc)
-	assert.True(t, got.Committed)
-	assert.Equal(t, int64(110), got.Updatetime)
-
-	// 暂存 snap-2 但随后回滚删除：snap-1 仍保持完好
-	m2 := &job_entity.JobPGManifest{
-		JobID: j1.ID, SnapshotID: "snap-2", ChainID: "chain-a", Seq: 2,
-		SystemID: "sys-1", PGMajor: 18, ManifestEnc: "enc-2",
-		Createtime: 200, Updatetime: 200,
-	}
-	require.NoError(t, repo.StagePGManifest(ctx, m2))
-	require.NoError(t, repo.DeletePGManifest(ctx, j1.ID, "snap-2"))
-	got, err = repo.LatestCommittedPGManifest(ctx, j1.ID)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, "snap-1", got.SnapshotID, "删除暂存清单不得影响上一份已提交清单")
-
-	// 提交一个不存在的快照必须报错，且不能删掉上一份已提交清单
-	assert.Error(t, repo.CommitPGManifest(ctx, j1.ID, "snap-missing", 210))
-	got, err = repo.LatestCommittedPGManifest(ctx, j1.ID)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, "snap-1", got.SnapshotID)
-
-	// 暂存 snap-3 并提交：成为新清单，旧清单 snap-1 被原子清理（只保留最新一份）
-	m3 := &job_entity.JobPGManifest{
-		JobID: j1.ID, SnapshotID: "snap-3", ChainID: "chain-a", Seq: 2,
-		SystemID: "sys-1", PGMajor: 18, ManifestEnc: "enc-3",
-		Createtime: 300, Updatetime: 300,
-	}
-	require.NoError(t, repo.StagePGManifest(ctx, m3))
-	require.NoError(t, repo.CommitPGManifest(ctx, j1.ID, "snap-3", 310))
-	got, err = repo.LatestCommittedPGManifest(ctx, j1.ID)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, "snap-3", got.SnapshotID)
-	var count int64
-	require.NoError(t, db.Ctx(ctx).Model(&job_entity.JobPGManifest{}).Where("job_id = ?", j1.ID).Count(&count).Error)
-	assert.Equal(t, int64(1), count, "提交新清单后该任务只保留一份最新清单")
-
-	// 给 j2 也写入一份已提交清单，验证删除 j1 不影响 j2
-	mOther := &job_entity.JobPGManifest{
-		JobID: j2.ID, SnapshotID: "snap-other", ChainID: "chain-b", Seq: 1,
-		SystemID: "sys-2", PGMajor: 18, ManifestEnc: "enc-other",
-		Createtime: 400, Updatetime: 400,
-	}
-	require.NoError(t, repo.StagePGManifest(ctx, mOther))
-	require.NoError(t, repo.CommitPGManifest(ctx, j2.ID, "snap-other", 410))
-
-	// 删除任务 j1 一并清理其清单
+	// 删除任务 j1 一并清理其引擎状态，j2 不受影响
 	require.NoError(t, repo.Delete(ctx, j1.ID))
-	got, err = repo.LatestCommittedPGManifest(ctx, j1.ID)
+	got, err := states.Latest(ctx, j1.ID)
 	require.NoError(t, err)
 	assert.Nil(t, got)
-	require.NoError(t, db.Ctx(ctx).Model(&job_entity.JobPGManifest{}).Where("job_id = ?", j1.ID).Count(&count).Error)
-	assert.Zero(t, count)
-
-	// j2 清单完好，DeletePGManifestsByJob 可显式清空 j2
-	got, err = repo.LatestCommittedPGManifest(ctx, j2.ID)
+	got, err = states.Latest(ctx, j2.ID)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	assert.Equal(t, "snap-other", got.SnapshotID)
-	require.NoError(t, repo.DeletePGManifestsByJob(ctx, j2.ID))
-	got, err = repo.LatestCommittedPGManifest(ctx, j2.ID)
-	require.NoError(t, err)
-	assert.Nil(t, got)
+	assert.Equal(t, "enc-2", got.StateEnc)
 }

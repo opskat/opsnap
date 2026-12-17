@@ -29,6 +29,7 @@ import (
 	"github.com/opskat/opsnap/internal/pkg/remotefs"
 	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/pkg/sshconn"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 	"github.com/opskat/opsnap/internal/repository/credential_repo"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 	"github.com/opskat/opsnap/internal/repository/repo_repo"
@@ -116,6 +117,7 @@ func setupJobTest(t *testing.T) *fixture {
 
 	db.SetDefault(gdb)
 	job_repo.RegisterJob(job_repo.NewJob())
+	backupstate_repo.RegisterBackupState(backupstate_repo.NewBackupState())
 	repo_repo.RegisterRepo(repo_repo.NewRepo())
 	server_repo.RegisterServer(server_repo.NewServer())
 	credential_repo.RegisterCredential(credential_repo.NewCredential())

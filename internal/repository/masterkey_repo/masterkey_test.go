@@ -29,8 +29,8 @@ func setupRekeyDB(t *testing.T) (context.Context, *gorm.DB) {
 	return db.WithContextDB(context.Background(), gdb), gdb
 }
 
-// TestRekeyIncludesJobPGManifests 轮换主密钥时 job_pg_manifests.manifest_enc 必须一并重加密，失败整体回滚
-func TestRekeyIncludesJobPGManifests(t *testing.T) {
+// TestRekeyIncludesBackupStates 轮换主密钥时 job_backup_states.state_enc 必须一并重加密，失败整体回滚
+func TestRekeyIncludesBackupStates(t *testing.T) {
 	ctx, gdb := setupRekeyDB(t)
 	oldSec, err := secret.New("old-master-key")
 	require.NoError(t, err)
@@ -42,7 +42,7 @@ func TestRekeyIncludesJobPGManifests(t *testing.T) {
 	pwEnc, err := oldSec.Encrypt("pg-secret-pw")
 	require.NoError(t, err)
 	j := &job_entity.Job{
-		Name: "pg", SourceType: job_entity.SourcePostgres, BackupMode: job_entity.BackupModePhysical,
+		Name: "pg", SourceType: job_entity.SourcePostgres, BackupMode: job_entity.BackupModeIncremental,
 		ConnMode: job_entity.ConnDirect, DBHost: "10.0.0.5", DBPort: 5432, DBUser: "bk", DBPassword: pwEnc,
 		Databases: []string{}, Paths: []string{}, Excludes: []string{}, ExtraArgs: []string{},
 		RepoID: 1, ScheduleKind: "daily", ScheduleTime: "03:00", RetentionPreset: "7d",
@@ -52,13 +52,10 @@ func TestRekeyIncludesJobPGManifests(t *testing.T) {
 	require.NoError(t, gdb.Create(j).Error)
 
 	rawManifest := []byte(`{"PostgreSQL-Backup-Manifest-Version":2,"System-Identifier":123456}`)
-	mf := &job_entity.JobPGManifest{
-		JobID: j.ID, SnapshotID: "snap-1", ChainID: "chain-1", Seq: 1,
-		SystemID: "123456", PGMajor: 18, Committed: true,
-	}
-	require.NoError(t, mf.SetManifest(rawManifest))
-	oldEnc := mf.ManifestEnc
-	require.NoError(t, gdb.Create(mf).Error)
+	st := &job_entity.JobBackupState{JobID: j.ID, Engine: "pg-physical", RunID: 1}
+	require.NoError(t, st.SetState(rawManifest))
+	oldEnc := st.StateEnc
+	require.NoError(t, gdb.Create(st).Error)
 
 	repo := NewMasterKey()
 	checkVal, err := newSec.Encrypt(masterkey_entity.CheckPlain)
@@ -74,24 +71,24 @@ func TestRekeyIncludesJobPGManifests(t *testing.T) {
 	// 成功重加密
 	require.NoError(t, repo.Rekey(ctx, rekeyFn, &masterkey_entity.MasterKey{CheckValue: checkVal, RotatedAt: 1000}))
 
-	var gotMF job_entity.JobPGManifest
-	require.NoError(t, gdb.First(&gotMF, mf.ID).Error)
-	assert.NotEqual(t, oldEnc, gotMF.ManifestEnc, "manifest_enc 应换用新主密钥重新加密")
+	var got job_entity.JobBackupState
+	require.NoError(t, gdb.First(&got, st.ID).Error)
+	assert.NotEqual(t, oldEnc, got.StateEnc, "state_enc 应换用新主密钥重新加密")
 
-	// 旧主密钥解不开，新主密钥能解出原清单明文
+	// 旧主密钥解不开，新主密钥能解出原状态明文
 	secret.SetDefault(oldSec)
-	_, err = gotMF.DecodeManifest()
+	_, err = got.DecodeState()
 	assert.Error(t, err)
 
 	secret.SetDefault(newSec)
-	decoded, err := gotMF.DecodeManifest()
+	decoded, err := got.DecodeState()
 	require.NoError(t, err)
 	assert.Equal(t, rawManifest, decoded)
 
 	// 若清单解密失败，Rekey 事务必须整体回滚（包括 jobs.db_password）
 	var beforeJob job_entity.Job
 	require.NoError(t, gdb.First(&beforeJob, j.ID).Error)
-	require.NoError(t, gdb.Model(&job_entity.JobPGManifest{}).Where("id = ?", mf.ID).Update("manifest_enc", "corrupt").Error)
+	require.NoError(t, gdb.Model(&job_entity.JobBackupState{}).Where("id = ?", st.ID).Update("state_enc", "corrupt").Error)
 	err = repo.Rekey(ctx, func(cipher string) (string, error) {
 		if cipher == "corrupt" {
 			return "", errors.New("decrypt failed")

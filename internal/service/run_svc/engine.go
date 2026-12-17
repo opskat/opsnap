@@ -72,8 +72,8 @@ type execution struct {
 	mirror   string
 	warnings []string
 
-	// stagedManifestSnapID StepExport 已暂存、待所有可回滚步骤（含 StepForget）通过后提交的物理备份清单快照 ID
-	stagedManifestSnapID string
+	// stagedState StepExport 已暂存、待所有可回滚步骤（含 StepForget）通过后保存的增量引擎状态
+	stagedState *SavedState
 	// skipRollback 导出阶段（如增量降级核验）已执行过回滚且失败，避免 steps() 重复回滚
 	skipRollback bool
 
@@ -226,16 +226,21 @@ func (e *execution) steps(ctx context.Context) (string, string) {
 		e.step(run_entity.StepForget, run_entity.StepSuccess, "")
 	}
 
-	// 已通过所有可回滚步骤（含 StepForget），原子提交本次暂存的物理备份清单并清理旧清单
-	if e.stagedManifestSnapID != "" {
+	// 已通过所有可回滚步骤（含 StepForget），保存本次暂存的增量引擎状态
+	if e.stagedState != nil {
+		eng, gerr := engineFor(e.job)
 		commitCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		cerr := job_repo.Job().CommitPGManifest(commitCtx, e.job.ID, e.stagedManifestSnapID, e.now().Unix())
+		var cerr error
+		if gerr != nil {
+			cerr = gerr
+		} else {
+			cerr = e.commitStagedState(commitCtx, eng)
+		}
 		cancel()
 		if cerr != nil {
 			e.rollback()
-			return e.failed(ctx, run_entity.StepExport, fmt.Errorf("提交物理备份清单失败：%w", cerr))
+			return e.failed(ctx, run_entity.StepExport, fmt.Errorf("保存增量备份状态失败：%w", cerr))
 		}
-		e.stagedManifestSnapID = ""
 	}
 
 	// 存储位置列表的占用、快照数和剩余空间随备份更新；仍持有共享锁。刷新失败不影响本次结果
@@ -351,8 +356,10 @@ func (e *execution) export(ctx context.Context) (string, error) {
 	if e.job.SourceType == job_entity.SourceFiles {
 		return e.exportFiles(ctx)
 	}
-	if e.job.IsPhysical() {
-		return e.exportPGPhysical(ctx)
+	if eng, err := engineFor(e.job); err != nil {
+		return "", err
+	} else if eng != nil {
+		return e.exportIncremental(ctx, eng)
 	}
 	return "", e.exportDatabases(ctx)
 }
@@ -639,12 +646,8 @@ func (e *execution) rollbackWithStatus() error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 
-	if e.stagedManifestSnapID != "" {
-		if err := job_repo.Job().DeletePGManifest(ctx, e.job.ID, e.stagedManifestSnapID); err != nil {
-			e.log.warnf("清理暂存备份清单（%s）失败：%v", e.stagedManifestSnapID, err)
-		}
-		e.stagedManifestSnapID = ""
-	}
+	// 暂存状态只在确认不回滚后才写入数据库，回滚时直接丢弃即可
+	e.stagedState = nil
 	if e.repo.Backend == nil {
 		return nil
 	}
@@ -678,23 +681,6 @@ func (e *execution) rollbackWithStatus() error {
 	e.mirror = ""
 	ids = uniqueIDs(ids)
 
-	// 兼容进程重启后 discardInterrupted 的回滚路径：一并删掉与本次失败运行快照对应的未提交暂存清单，
-	// 绝不误删上一份已提交清单
-	if e.job.IsPhysical() && len(ids) > 0 {
-		committed, cerr := job_repo.Job().LatestCommittedPGManifest(ctx, e.job.ID)
-		if cerr != nil {
-			e.log.warnf("回滚时读取已提交备份清单失败，跳过按快照 ID 清理暂存清单：%v", cerr)
-		} else {
-			for _, id := range ids {
-				if committed != nil && committed.SnapshotID == id {
-					continue
-				}
-				if err := job_repo.Job().DeletePGManifest(ctx, e.job.ID, id); err != nil {
-					e.log.warnf("清理暂存备份清单（%s）失败：%v", id, err)
-				}
-			}
-		}
-	}
 	if len(ids) == 0 {
 		return queryErr
 	}

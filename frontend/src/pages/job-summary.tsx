@@ -3,8 +3,8 @@ import { Check, CircleDashed, Copy, Loader2, Lock, TriangleAlert, X } from "luci
 import { Button } from "@/components/ui/button";
 import { FormError, Mono, Sheet, useCopy } from "@/components/bits";
 import type { JobCheck, JobTestResult } from "@/lib/api";
-import { isPhysical, scheduleText, sourceSummary, type JobForm } from "@/lib/jobs";
-import { physicalRetentionSentence, retentionSentence } from "@/lib/retention";
+import { isIncremental, scheduleText, sourceSummary, type JobForm } from "@/lib/jobs";
+import { chainRetentionSentence, retentionSentence } from "@/lib/retention";
 import { cn } from "@/lib/utils";
 
 /** 连接测试的状态；结果只对生成它的那份配置（sig）有效 */
@@ -49,7 +49,7 @@ export function JobSummary({
   onCancel: () => void;
 }) {
   const src = sourceSummary(form, serverName);
-  const physical = isPhysical(form);
+  const incremental = isIncremental(form);
   return (
     <aside aria-label="摘要" className="xl:sticky xl:top-8 xl:self-start">
       <Sheet className="overflow-hidden">
@@ -67,7 +67,7 @@ export function JobSummary({
           </SummaryRow>
           <SummaryRow k="计划">{scheduleText(form.schedule)}</SummaryRow>
           <SummaryRow k="保留">
-            {physical ? physicalRetentionSentence(form.retention) : retentionSentence(form.retention, estimate)}
+            {incremental ? chainRetentionSentence(form.retention) : retentionSentence(form.retention, estimate)}
           </SummaryRow>
         </dl>
 

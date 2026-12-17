@@ -5,14 +5,14 @@ import {
   chainLabel,
   fileSuffix,
   fmtSnapshotTime,
-  isPhysicalSnapshot,
+  isChainSnapshot,
   noFullIntervalWarning,
-  physicalKindLabel,
+  chainKindLabel,
   pickedSummary,
   rootPath,
   withoutDescendants,
 } from "./snapshots";
-import type { SnapshotEntry, SnapshotItem, SnapshotPhysical } from "./api";
+import type { SnapshotEntry, SnapshotItem, SnapshotChain } from "./api";
 
 const entry = (over: Partial<SnapshotEntry>): SnapshotEntry => ({
   name: "a",
@@ -23,13 +23,13 @@ const entry = (over: Partial<SnapshotEntry>): SnapshotEntry => ({
   ...over,
 });
 
-const physical = (over: Partial<SnapshotPhysical> = {}): SnapshotPhysical => ({
+const chainInfo = (over: Partial<SnapshotChain> = {}): SnapshotChain => ({
   kind: "inc",
   chain_id: "chain-a",
   seq: 2,
   parent_id: "c".repeat(64),
-  system_id: "7000000000000000000",
-  pg_major: 18,
+  engine: "pg-physical",
+  identity: "7000000000000000000/18",
   restore_time: 0,
   archive_size: -1,
   path: "/postgres/physical.tar",
@@ -53,15 +53,15 @@ describe("快照辅助函数", () => {
   });
 
   it("按单个快照自身的元数据判断物理快照，不依赖任务当前模式", () => {
-    expect(isPhysicalSnapshot({})).toBe(false);
-    expect(isPhysicalSnapshot({ physical: null })).toBe(false);
-    expect(isPhysicalSnapshot({ physical: physical() })).toBe(true);
+    expect(isChainSnapshot({})).toBe(false);
+    expect(isChainSnapshot({ chain: null })).toBe(false);
+    expect(isChainSnapshot({ chain: chainInfo() })).toBe(true);
   });
 
   it("物理快照的类型文字，元数据损坏时给出未知", () => {
-    expect(physicalKindLabel({ kind: "full" })).toBe("全量");
-    expect(physicalKindLabel({ kind: "inc" })).toBe("增量");
-    expect(physicalKindLabel({ kind: "" })).toBe("类型未知");
+    expect(chainKindLabel({ kind: "full" })).toBe("全量");
+    expect(chainKindLabel({ kind: "inc" })).toBe("增量");
+    expect(chainKindLabel({ kind: "" })).toBe("类型未知");
   });
 
   it("物理快照的所属链与链内位置", () => {
@@ -72,11 +72,11 @@ describe("快照辅助函数", () => {
   });
 
   it("只有物理模式且全量间隔为 0 时才持续显示不自动全量的警告", () => {
-    expect(noFullIntervalWarning({ backup_mode: "physical", full_interval_days: 0 })).toBe(true);
-    expect(noFullIntervalWarning({ backup_mode: "physical", full_interval_days: 7 })).toBe(false);
+    expect(noFullIntervalWarning({ backup_mode: "incremental", full_interval_days: 0 })).toBe(true);
+    expect(noFullIntervalWarning({ backup_mode: "incremental", full_interval_days: 7 })).toBe(false);
     expect(noFullIntervalWarning({ backup_mode: "logical", full_interval_days: 0 })).toBe(false);
     expect(noFullIntervalWarning({ backup_mode: undefined, full_interval_days: 0 })).toBe(false);
-    expect(noFullIntervalWarning({ backup_mode: "physical" })).toBe(false);
+    expect(noFullIntervalWarning({ backup_mode: "incremental" })).toBe(false);
   });
 
   it("新增量的相对条：最大的占满，未知为 0，有数据至少露出一点", () => {

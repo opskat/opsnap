@@ -36,6 +36,7 @@ import (
 	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/pkg/sshconn/sshconntest"
 	"github.com/opskat/opsnap/internal/repository/alert_repo"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 	"github.com/opskat/opsnap/internal/repository/credential_repo"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 	"github.com/opskat/opsnap/internal/repository/notify_repo"
@@ -100,6 +101,7 @@ func (l *fakeLister) list(_ context.Context, _ *job_entity.Job, addr string) ([]
 }
 
 type fixture struct {
+	t       *testing.T
 	ctx     context.Context
 	db      *gorm.DB
 	svc     *runSvc
@@ -128,6 +130,7 @@ func setupRunTest(t *testing.T) *fixture {
 
 	db.SetDefault(gdb)
 	job_repo.RegisterJob(job_repo.NewJob())
+	backupstate_repo.RegisterBackupState(backupstate_repo.NewBackupState())
 	repo_repo.RegisterRepo(repo_repo.NewRepo())
 	server_repo.RegisterServer(server_repo.NewServer())
 	credential_repo.RegisterCredential(credential_repo.NewCredential())
@@ -137,7 +140,7 @@ func setupRunTest(t *testing.T) *fixture {
 	notify_repo.RegisterNotify(notify_repo.NewNotify())
 
 	f := &fixture{
-		db: gdb, ctx: db.WithContextDB(context.Background(), gdb),
+		t: t, db: gdb, ctx: db.WithContextDB(context.Background(), gdb),
 		exec: executor.NewFake(), notify: &fakeNotify{}, lister: &fakeLister{},
 		dataDir: t.TempDir(), mount: t.TempDir(),
 	}

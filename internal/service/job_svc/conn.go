@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -186,10 +185,10 @@ func (s *jobSvc) testConnection(ctx context.Context, req *jobapi.TestRequest) (*
 	return b.response(), nil
 }
 
-// checkDatabase 数据库的可达、认证、权限三项（PostgreSQL 物理模式走专属前置检查）；SSH 不通时全部跳过
+// checkDatabase 数据库的可达、认证、权限三项（增量模式走增量引擎的专属前置检查）；SSH 不通时全部跳过
 func (s *jobSvc) checkDatabase(ctx context.Context, j *job_entity.Job, addr string, sshOK bool, b *checkBuilder) error {
-	if j.IsPhysical() {
-		return s.checkPGPhysical(ctx, j, addr, sshOK, b)
+	if j.IsIncremental() {
+		return s.checkIncremental(ctx, j, addr, sshOK, b)
 	}
 	const (
 		reachLabel = "数据库可达"
@@ -232,194 +231,42 @@ func (s *jobSvc) checkDatabase(ctx context.Context, j *job_entity.Job, addr stri
 	return nil
 }
 
-// checkPGPhysical PostgreSQL 物理模式连接前置检查：逐项检查服务端版本、内置客户端、wal_level、
-// 复制权限与物理复制连接、summarize_wal、自定义表空间，以及 wal_keep_size（为 0 时标警告态）。
-func (s *jobSvc) checkPGPhysical(ctx context.Context, j *job_entity.Job, addr string, sshOK bool, b *checkBuilder) error {
+// checkIncremental 增量模式连接前置检查：数据库可达与认证通过后，由任务数据源对应的增量引擎逐项检查自己的前置条件
+func (s *jobSvc) checkIncremental(ctx context.Context, j *job_entity.Job, addr string, sshOK bool, b *checkBuilder) error {
 	const (
-		reachLabel       = "数据库可达"
-		authLabel        = "认证通过"
-		versionLabel     = "服务端 PostgreSQL ≥ 17"
-		clientLabel      = "内置 pg_basebackup 支持增量且版本兼容"
-		walLevelLabel    = "wal_level 不为 minimal"
-		replLabel        = "复制权限与物理复制连接"
-		summarizeLabel   = "summarize_wal 已开启"
-		tablespacesLabel = "无自定义表空间"
-		walKeepLabel     = "wal_keep_size 已配置"
+		reachLabel = "数据库可达"
+		authLabel  = "认证通过"
 	)
-	skipPhysical := func() {
-		b.skip(jobapi.CheckPGVersion, versionLabel)
-		b.skip(jobapi.CheckPGClient, clientLabel)
-		b.skip(jobapi.CheckPGWALLevel, walLevelLabel)
-		b.skip(jobapi.CheckPGReplication, replLabel)
-		b.skip(jobapi.CheckPGSummarizeWAL, summarizeLabel)
-		b.skip(jobapi.CheckPGTablespaces, tablespacesLabel)
-		b.skip(jobapi.CheckPGWALKeepSize, walKeepLabel)
+	eng := preflightFor(j.SourceType)
+	if eng == nil {
+		return fmt.Errorf("数据源 %q 不支持增量备份前置检查", j.SourceType)
 	}
 	if !sshOK {
 		b.skip(jobapi.CheckDBReach, reachLabel)
 		b.skip(jobapi.CheckDBAuth, authLabel)
-		skipPhysical()
+		eng.skip(b)
 		return nil
-	}
-	probe, err := s.probes(j.SourceType)
-	if err != nil {
-		return err
-	}
-	pp, ok := probe.(PGPhysicalProbe)
-	if !ok {
-		return fmt.Errorf("数据源 %q 不支持物理模式前置检查", j.SourceType)
 	}
 	tgt, err := s.target(j, addr)
 	if err != nil {
 		return err
 	}
-	d := pp.DiagnosePGPhysical(ctx, tgt)
+	d := eng.diagnose(ctx, s, tgt)
 	switch {
 	case d.Reach != nil:
 		b.fail(jobapi.CheckDBReach, reachLabel, d.Reach.Message, "")
 		b.skip(jobapi.CheckDBAuth, authLabel)
-		skipPhysical()
+		eng.skip(b)
 	case d.Auth != nil:
 		b.ok(jobapi.CheckDBReach, reachLabel, "")
 		b.fail(jobapi.CheckDBAuth, authLabel, d.Auth.Message, "")
-		skipPhysical()
-	case d.QueryErr != "":
-		b.ok(jobapi.CheckDBReach, reachLabel, "")
-		b.ok(jobapi.CheckDBAuth, authLabel, "")
-		b.fail(jobapi.CheckPGVersion, versionLabel, "查询服务端参数失败："+d.QueryErr, "")
-		b.skip(jobapi.CheckPGClient, clientLabel)
-		b.skip(jobapi.CheckPGWALLevel, walLevelLabel)
-		b.skip(jobapi.CheckPGReplication, replLabel)
-		b.skip(jobapi.CheckPGSummarizeWAL, summarizeLabel)
-		b.skip(jobapi.CheckPGTablespaces, tablespacesLabel)
-		b.skip(jobapi.CheckPGWALKeepSize, walKeepLabel)
+		eng.skip(b)
 	default:
 		b.ok(jobapi.CheckDBReach, reachLabel, "")
 		b.ok(jobapi.CheckDBAuth, authLabel, "")
-		s.evalPGPhysicalChecks(ctx, j, d, b)
+		eng.evaluate(ctx, s, j, d, b)
 	}
 	return nil
-}
-
-// evalPGPhysicalChecks 在数据库连接与认证通过后，逐项评估 PostgreSQL 物理模式前置条件。
-func (s *jobSvc) evalPGPhysicalChecks(ctx context.Context, j *job_entity.Job, d PGPhysicalDiagnosis, b *checkBuilder) {
-	const (
-		versionLabel     = "服务端 PostgreSQL ≥ 17"
-		clientLabel      = "内置 pg_basebackup 支持增量且版本兼容"
-		walLevelLabel    = "wal_level 不为 minimal"
-		replLabel        = "复制权限与物理复制连接"
-		summarizeLabel   = "summarize_wal 已开启"
-		tablespacesLabel = "无自定义表空间"
-		walKeepLabel     = "wal_keep_size 已配置"
-	)
-
-	// 1. 服务端 PostgreSQL >= 17
-	if d.ServerMajor >= 17 {
-		detail := ""
-		if d.ServerVersion != "" {
-			detail = "PostgreSQL " + d.ServerVersion
-		}
-		b.ok(jobapi.CheckPGVersion, versionLabel, detail)
-	} else {
-		ver := d.ServerVersion
-		if ver == "" {
-			ver = strconv.Itoa(d.ServerMajor)
-		}
-		b.fail(jobapi.CheckPGVersion, versionLabel,
-			fmt.Sprintf("当前服务端版本为 PostgreSQL %s，物理增量备份需要 PostgreSQL 17 及以上", ver), "")
-	}
-
-	// 2. 内置 pg_basebackup 支持增量且主版本 >= 服务端主版本
-	ci := s.pgClient(ctx)
-	switch {
-	case !ci.Found:
-		reason := "未找到内置 pg_basebackup 客户端"
-		if ci.Err != "" {
-			reason += "：" + ci.Err
-		}
-		b.fail(jobapi.CheckPGClient, clientLabel, reason, "")
-	case ci.Err != "":
-		b.fail(jobapi.CheckPGClient, clientLabel, ci.Err, "")
-	case !ci.SupportsInc || ci.Major < 17:
-		b.fail(jobapi.CheckPGClient, clientLabel,
-			fmt.Sprintf("内置 pg_basebackup（主版本 %d）不支持 --incremental，需升级 opsnap 内置 PostgreSQL 客户端至 17 及以上", ci.Major), "")
-	case d.ServerMajor > 0 && ci.Major < d.ServerMajor:
-		b.fail(jobapi.CheckPGClient, clientLabel,
-			fmt.Sprintf("内置 pg_basebackup 主版本（%d）低于服务端主版本（%d），不支持物理备份", ci.Major, d.ServerMajor), "")
-	default:
-		b.ok(jobapi.CheckPGClient, clientLabel, fmt.Sprintf("客户端主版本 %d", ci.Major))
-	}
-
-	// 3. wal_level 不为 minimal
-	if d.WALLevel == "" || strings.EqualFold(d.WALLevel, "minimal") {
-		cur := d.WALLevel
-		if cur == "" {
-			cur = "未知"
-		}
-		b.fail(jobapi.CheckPGWALLevel, walLevelLabel,
-			fmt.Sprintf("当前 wal_level 为 %s，物理备份需要 replica 或 logical", cur),
-			"ALTER SYSTEM SET wal_level = 'replica';\n-- 修改 wal_level 后需重启 PostgreSQL 生效")
-	} else {
-		b.ok(jobapi.CheckPGWALLevel, walLevelLabel, "当前值："+d.WALLevel)
-	}
-
-	// 4. 复制权限与物理复制连接（replication=true，覆盖 pg_hba.conf）
-	switch {
-	case d.HasReplicationRole && d.ReplicationConnErr == "":
-		b.ok(jobapi.CheckPGReplication, replLabel, "")
-	case !d.HasReplicationRole:
-		alterCmd := fmt.Sprintf("ALTER ROLE %s REPLICATION;", quoteIdent(j.DBUser))
-		if d.ReplicationConnErr != "" && strings.Contains(strings.ToLower(d.ReplicationConnErr), "pg_hba.conf") {
-			b.fail(jobapi.CheckPGReplication, replLabel,
-				fmt.Sprintf("当前用户缺少 REPLICATION 权限，且物理复制连接被 pg_hba.conf 拒绝：%s", d.ReplicationConnErr),
-				fmt.Sprintf("%s\n# 在 pg_hba.conf 添加复制规则后执行 SELECT pg_reload_conf();\nhost replication %s <客户端网段/CIDR> scram-sha-256", alterCmd, pgHBAUser(j.DBUser)))
-		} else {
-			b.fail(jobapi.CheckPGReplication, replLabel, "当前用户缺少 REPLICATION 权限", alterCmd)
-		}
-	default:
-		b.fail(jobapi.CheckPGReplication, replLabel,
-			fmt.Sprintf("无法建立物理复制连接（请检查 pg_hba.conf 的 replication 规则）：%s", d.ReplicationConnErr),
-			fmt.Sprintf("# 在 pg_hba.conf 添加复制连接规则后执行 SELECT pg_reload_conf();\nhost replication %s <客户端网段/CIDR> scram-sha-256", pgHBAUser(j.DBUser)))
-	}
-
-	// 5. summarize_wal 已开启
-	if d.ServerMajor < 17 {
-		b.note(jobapi.CheckPGSummarizeWAL, summarizeLabel, "服务端版本低于 PostgreSQL 17，不支持 summarize_wal")
-	} else if strings.EqualFold(d.SummarizeWAL, "on") {
-		b.ok(jobapi.CheckPGSummarizeWAL, summarizeLabel, "")
-	} else {
-		cur := d.SummarizeWAL
-		if cur == "" {
-			cur = "off"
-		}
-		b.fail(jobapi.CheckPGSummarizeWAL, summarizeLabel,
-			fmt.Sprintf("当前 summarize_wal 为 %s，物理增量备份需要开启", cur),
-			"ALTER SYSTEM SET summarize_wal = on;\nSELECT pg_reload_conf();")
-	}
-
-	// 6. 无自定义表空间
-	if len(d.CustomTablespaces) == 0 {
-		b.ok(jobapi.CheckPGTablespaces, tablespacesLabel, "")
-	} else {
-		b.fail(jobapi.CheckPGTablespaces, tablespacesLabel,
-			fmt.Sprintf("检测到自定义表空间（%s），流式物理备份仅支持默认表空间", strings.Join(d.CustomTablespaces, "、")), "")
-	}
-
-	// 7. wal_keep_size：为 0 时标警告态（ok=true, warning=true），不阻断 TestResponse.OK
-	switch {
-	case d.WALKeepSizeMB < 0:
-		b.note(jobapi.CheckPGWALKeepSize, walKeepLabel, "服务端不支持 wal_keep_size 参数")
-	case d.WALKeepSizeMB == 0:
-		b.warn(jobapi.CheckPGWALKeepSize, walKeepLabel,
-			"当前 wal_keep_size 为 0，长时间备份期间服务端可能回收所需 WAL 导致失败；建议保留足够覆盖最长备份时间的 WAL",
-			"ALTER SYSTEM SET wal_keep_size = '2GB';\nSELECT pg_reload_conf();")
-	default:
-		detail := d.WALKeepSizeDisplay
-		if detail == "" {
-			detail = fmt.Sprintf("%dMB", d.WALKeepSizeMB)
-		}
-		b.ok(jobapi.CheckPGWALKeepSize, walKeepLabel, "当前值："+detail)
-	}
 }
 
 // checkRepo 目标存储位置存在且已挂载
