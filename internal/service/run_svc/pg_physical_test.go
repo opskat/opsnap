@@ -1108,7 +1108,7 @@ func TestRetentionChainForgetAndPending(t *testing.T) {
 			ConnMode: job_entity.ConnDirect, DBHost: "h", DBPort: 1, RetentionPreset: "7d",
 		})
 		jt := jobTag(j.ID)
-		// 损坏的物理快照（缺少 pg-chain 与 pg-kind 等）
+		// 损坏的增量快照（缺少 chain 与 kind 等链标签）
 		snapsJSON := "[" + strings.Join([]string{
 			makeSnapJSON(testFullID1, baseTime.Add(-10*24*time.Hour), nil, []string{"/" + pgphysical.SnapshotPath}, []string{jt, "mode:pg-physical", "kind:inc"}),
 			makeSnapJSON(testFullID4, baseTime, nil, []string{"/redis/dump.rdb"}, []string{jt}),

@@ -846,12 +846,14 @@ func TestRecoveryBundleHasNoSecrets(t *testing.T) {
 				assert.NotContains(t, b.Content, s, "恢复包不能包含任何密钥或密码")
 			}
 			// 独立恢复指南：包含 PostgreSQL 物理增量链恢复说明
+			// 标签名必须与 chain.FormatTags 实际写进快照的一致，否则用户按恢复包在 restic 里找不到链
 			for _, want := range []string{
-				"mode:pg-physical",
-				"pg-chain",
-				"pg-seq",
-				"pg-parent",
-				"pg-major",
+				"--tag mode:pg-physical",
+				"kind:full|inc",
+				"chain:<",
+				"seq:<",
+				"parent:<",
+				"identity:<",
 				"/postgres/physical.tar",
 				"pg_combinebackup",
 				"chmod 0700",
@@ -860,6 +862,9 @@ func TestRecoveryBundleHasNoSecrets(t *testing.T) {
 				"archive_mode=off",
 			} {
 				assert.Contains(t, b.Content, want, "恢复包应补充物理链独立恢复说明")
+			}
+			for _, stale := range []string{"pg-kind", "pg-chain", "pg-seq", "pg-parent", "pg-sysid", "pg-major"} {
+				assert.NotContains(t, b.Content, stale, "恢复包不能再用重构前的旧标签名")
 			}
 		})
 	}
