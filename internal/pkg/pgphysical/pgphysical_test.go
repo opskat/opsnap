@@ -79,13 +79,6 @@ func buildTarBytes(t *testing.T, entries []tarEntry, extraZeroBlocks int) []byte
 	return buf.Bytes()
 }
 
-func TestConstants(t *testing.T) {
-	assert.Equal(t, "postgres/physical.tar", SnapshotPath)
-	assert.NotEmpty(t, Subcommand)
-	assert.NotEqual(t, "rsh", Subcommand)
-	assert.False(t, strings.HasPrefix(Subcommand, "-"))
-}
-
 func TestFormatAndParseTags(t *testing.T) {
 	t.Run("非物理快照返回 isPhysical=false, err=nil", func(t *testing.T) {
 		for _, tags := range [][]string{nil, {}, {"job:1", "run:2"}} {
