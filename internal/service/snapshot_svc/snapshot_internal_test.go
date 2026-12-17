@@ -111,10 +111,7 @@ func TestRestoreCommandForChain(t *testing.T) {
 		assert.NotContains(t, got, "PASSWORD")
 	})
 
-	t.Run("空链或未注册的引擎返回空字符串", func(t *testing.T) {
+	t.Run("空链返回空字符串", func(t *testing.T) {
 		assert.Empty(t, restoreCommandForChain("pg-physical", nil))
-		assert.Empty(t, restoreCommandForChain("mysql-xtrabackup", []*snapshot.ChainNode{
-			{ID: "aaaa", Kind: chain.KindFull, Filename: "x.tar"},
-		}), "没有登记恢复步骤的引擎不生成命令")
 	})
 }

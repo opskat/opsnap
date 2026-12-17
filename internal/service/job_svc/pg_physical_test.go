@@ -199,9 +199,24 @@ func TestConnectionPostgresPhysical(t *testing.T) {
 		return in
 	}
 
+	t.Run("查询服务端参数失败时只报告版本错误并跳过其余项目", func(t *testing.T) {
+		f.probe.pgPhysical = PGPhysicalDiagnosis{QueryErr: "permission denied for function pg_control_system"}
+		f.pgClient = PGClientInfo{Found: true, Major: 18, SupportsInc: true}
+		resp, err := f.svc.Test(f.ctx, jobapi.NewTestRequest(0, ptr(physInput())))
+		require.NoError(t, err)
+		assert.False(t, resp.OK)
+		assert.True(t, checkOf(t, resp, jobapi.CheckDBReach).OK)
+		assert.True(t, checkOf(t, resp, jobapi.CheckDBAuth).OK)
+		version := checkOf(t, resp, jobapi.CheckPGVersion)
+		assert.False(t, version.OK)
+		assert.Contains(t, version.Reason, "查询服务端参数失败：permission denied for function pg_control_system")
+		for _, key := range []string{jobapi.CheckPGClient, jobapi.CheckPGWALLevel, jobapi.CheckPGReplication, jobapi.CheckPGSummarizeWAL, jobapi.CheckPGTablespaces, jobapi.CheckPGWALKeepSize} {
+			assert.True(t, checkOf(t, resp, key).Skipped, key)
+		}
+	})
 	t.Run("全部前置检查通过", func(t *testing.T) {
 		f.probe.pgPhysical = okPGPhysicalDiagnosis()
-		f.pgClient = PGClientInfo{Found: true, Version: "pg_basebackup (PostgreSQL) 18.4", Major: 18, SupportsInc: true}
+		f.pgClient = PGClientInfo{Found: true, Major: 18, SupportsInc: true}
 		resp, err := f.svc.Test(f.ctx, jobapi.NewTestRequest(0, ptr(physInput())))
 		require.NoError(t, err)
 		assert.True(t, resp.OK)
@@ -234,7 +249,7 @@ func TestConnectionPostgresPhysical(t *testing.T) {
 
 	t.Run("内置 pg_basebackup 主版本低于服务端或不支持增量时失败", func(t *testing.T) {
 		f.probe.pgPhysical = okPGPhysicalDiagnosis()
-		f.pgClient = PGClientInfo{Found: true, Version: "pg_basebackup (PostgreSQL) 17.2", Major: 17, SupportsInc: true}
+		f.pgClient = PGClientInfo{Found: true, Major: 17, SupportsInc: true}
 		resp, err := f.svc.Test(f.ctx, jobapi.NewTestRequest(0, ptr(physInput())))
 		require.NoError(t, err)
 		assert.False(t, resp.OK)
@@ -243,12 +258,12 @@ func TestConnectionPostgresPhysical(t *testing.T) {
 		assert.Contains(t, c.Reason, "17")
 		assert.Contains(t, c.Reason, "18")
 
-		f.pgClient = PGClientInfo{Found: true, Version: "pg_basebackup (PostgreSQL) 18.0", Major: 18, SupportsInc: false}
+		f.pgClient = PGClientInfo{Found: true, Major: 18, SupportsInc: false}
 		resp, err = f.svc.Test(f.ctx, jobapi.NewTestRequest(0, ptr(physInput())))
 		require.NoError(t, err)
 		assert.False(t, resp.OK)
 		assert.False(t, checkOf(t, resp, jobapi.CheckPGClient).OK)
-		f.pgClient = PGClientInfo{Found: true, Version: "pg_basebackup (PostgreSQL) 18.4", Major: 18, SupportsInc: true}
+		f.pgClient = PGClientInfo{Found: true, Major: 18, SupportsInc: true}
 	})
 
 	t.Run("服务端 PG<17、wal_level=minimal、缺复制权限、缺 pg_hba、summarize_wal=off、自定义表空间逐项报错并给修复示例", func(t *testing.T) {
@@ -351,7 +366,7 @@ func TestConnectionPostgresPhysical(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, resp.OK)
 		assert.False(t, checkOf(t, resp, jobapi.CheckPGClient).OK)
-		f.pgClient = PGClientInfo{Found: true, Version: "pg_basebackup (PostgreSQL) 18.4", Major: 18, SupportsInc: true}
+		f.pgClient = PGClientInfo{Found: true, Major: 18, SupportsInc: true}
 	})
 }
 

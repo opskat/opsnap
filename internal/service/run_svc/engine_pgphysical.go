@@ -59,8 +59,6 @@ type PGPhysicalInfo struct {
 	SummarizedTLI uint32
 	// SummarizedLSN pg_get_wal_summarizer_state() 返回的已汇总到的 LSN
 	SummarizedLSN string
-	// PendingLSN pg_get_wal_summarizer_state() 返回的待汇总 LSN
-	PendingLSN string
 	// SummarizerPID pg_get_wal_summarizer_state() 返回的 WAL summarizer 后台进程 PID（0 表示未运行）
 	SummarizerPID int
 }
@@ -105,10 +103,9 @@ func inspectPGReal(ctx context.Context, conn cmdbuild.DBConn) (PGPhysicalInfo, e
 	err = db.QueryRowContext(ctx, `SELECT
 		COALESCE(summarized_tli, 0)::bigint,
 		COALESCE(summarized_lsn::text, ''),
-		COALESCE(pending_lsn::text, ''),
 		COALESCE(summarizer_pid, 0)
 	FROM pg_get_wal_summarizer_state()`).
-		Scan(&tli, &info.SummarizedLSN, &info.PendingLSN, &info.SummarizerPID)
+		Scan(&tli, &info.SummarizedLSN, &info.SummarizerPID)
 	if err != nil {
 		return PGPhysicalInfo{}, fmt.Errorf("查询 PostgreSQL WAL Summarizer 状态失败：%w", err)
 	}
@@ -228,10 +225,9 @@ func (pgPhysicalEngine) Plan(now time.Time, fullIntervalDays int, rawIns Inspect
 
 	// 2. 集群标识或 PostgreSQL 主版本与已有链不一致 → 全量，开新链
 	if prev.Node.Identity != pgphysical.Identity(ins.SystemID, ins.PGMajor) {
-		sysID, major, _ := pgphysical.SplitIdentity(prev.Node.Identity)
 		return fullPlan(now, ins,
-			fmt.Sprintf("集群标识或 PostgreSQL 主版本发生变化（由 %s/PG%d 变为 %s/PG%d），开启新链执行全量备份",
-				sysID, major, ins.SystemID, ins.PGMajor),
+			fmt.Sprintf("集群标识或 PostgreSQL 主版本发生变化（由 %s 变为 %s），开启新链执行全量备份",
+				prev.Node.Identity, pgphysical.Identity(ins.SystemID, ins.PGMajor)),
 			false, "")
 	}
 
@@ -308,7 +304,10 @@ func (pgPhysicalEngine) Plan(now time.Time, fullIntervalDays int, rawIns Inspect
 func (pgPhysicalEngine) Build(p Plan, conn cmdbuild.DBConn, prev *SavedState, tmpDir string, env BuildEnv) (cmdbuild.Cmd, string, error) {
 	extra, _ := p.Engine.(*pgPlanExtra)
 	var prevManifestPath string
-	if p.Node.Kind == chain.KindInc && extra != nil {
+	if p.Node.Kind == chain.KindInc {
+		if extra == nil || len(extra.prevManifest) == 0 {
+			return cmdbuild.Cmd{}, "", fmt.Errorf("增量计划缺少上一次备份的清单")
+		}
 		prevManifestPath = filepath.Join(tmpDir, "prev.manifest")
 		if err := os.WriteFile(prevManifestPath, extra.prevManifest, 0o600); err != nil {
 			return cmdbuild.Cmd{}, "", fmt.Errorf("写入临时参考备份清单失败：%w", err)

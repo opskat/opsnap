@@ -5,14 +5,13 @@ import {
   chainLabel,
   fileSuffix,
   fmtSnapshotTime,
-  isChainSnapshot,
   noFullIntervalWarning,
   chainKindLabel,
   pickedSummary,
   rootPath,
   withoutDescendants,
 } from "./snapshots";
-import type { SnapshotEntry, SnapshotItem, SnapshotChain } from "./api";
+import type { SnapshotEntry, SnapshotItem } from "./api";
 
 const entry = (over: Partial<SnapshotEntry>): SnapshotEntry => ({
   name: "a",
@@ -20,24 +19,6 @@ const entry = (over: Partial<SnapshotEntry>): SnapshotEntry => ({
   type: "file",
   size: 10,
   mtime: 0,
-  ...over,
-});
-
-const chainInfo = (over: Partial<SnapshotChain> = {}): SnapshotChain => ({
-  kind: "inc",
-  chain_id: "chain-a",
-  seq: 2,
-  parent_id: "c".repeat(64),
-  engine: "pg-physical",
-  identity: "7000000000000000000/18",
-  restore_time: 0,
-  archive_size: -1,
-  path: "/postgres/physical.tar",
-  filename: "订单库-inc-2-bbbbbbbb.tar",
-  recoverable: true,
-  broken_reason: "",
-  chain: [],
-  restore_command: "",
   ...over,
 });
 
@@ -50,12 +31,6 @@ describe("快照辅助函数", () => {
       monthly: "每月",
       dependency: "被后续增量依赖",
     });
-  });
-
-  it("按单个快照自身的元数据判断物理快照，不依赖任务当前模式", () => {
-    expect(isChainSnapshot({})).toBe(false);
-    expect(isChainSnapshot({ chain: null })).toBe(false);
-    expect(isChainSnapshot({ chain: chainInfo() })).toBe(true);
   });
 
   it("物理快照的类型文字，元数据损坏时给出未知", () => {

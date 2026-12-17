@@ -128,7 +128,7 @@ func setupJobTest(t *testing.T) *fixture {
 		db: gdb, ctx: db.WithContextDB(context.Background(), gdb),
 		probe:    &fakeProbe{pgPhysical: okPGPhysicalDiagnosis()},
 		tunnel:   &fakeTunnel{localTo: "127.0.0.1:45678"},
-		pgClient: PGClientInfo{Found: true, Version: "pg_basebackup (PostgreSQL) 18.4", Major: 18, SupportsInc: true},
+		pgClient: PGClientInfo{Found: true, Major: 18, SupportsInc: true},
 		exec:     executor.NewFake(), now: time.Date(2026, 10, 15, 12, 0, 0, 0, time.UTC),
 	}
 	// 存储位置的 restic 命令一律经替身执行器，用来断言「没有执行任何命令」

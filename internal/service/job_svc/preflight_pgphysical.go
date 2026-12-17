@@ -16,8 +16,6 @@ import (
 // incrementalPreflight 一种增量引擎在「测试连接」时的专属前置检查。通用层只负责可达与认证两项，
 // 其余项目由引擎自己列出；接口只认识 checkBuilder，不认识任何具体数据库
 type incrementalPreflight interface {
-	// engineName 与 job_entity 登记的数据源 → 增量引擎映射一致
-	engineName() string
 	// diagnose 采集引擎需要的服务端信息；Reach/Auth 非空表示连不上或认证失败，其余字段可不填
 	diagnose(ctx context.Context, s *jobSvc, t Target) PGPhysicalDiagnosis
 	// skip 前面的检查没通过时，把引擎自己的项目全部标为跳过
@@ -38,8 +36,6 @@ func preflightFor(sourceType string) incrementalPreflight {
 
 // pgPhysicalPreflight PostgreSQL 物理增量的前置检查
 type pgPhysicalPreflight struct{}
-
-func (pgPhysicalPreflight) engineName() string { return "pg-physical" }
 
 func (pgPhysicalPreflight) diagnose(ctx context.Context, s *jobSvc, t Target) PGPhysicalDiagnosis {
 	probe, err := s.probes(job_entity.SourcePostgres)
@@ -82,6 +78,21 @@ func (pgPhysicalPreflight) evaluate(ctx context.Context, s *jobSvc, j *job_entit
 		tablespacesLabel = "无自定义表空间"
 		walKeepLabel     = "wal_keep_size 已配置"
 	)
+	if d.QueryErr != "" {
+		b.fail(jobapi.CheckPGVersion, versionLabel, "查询服务端参数失败："+d.QueryErr, "")
+		for _, check := range []struct{ key, label string }{
+			{jobapi.CheckPGClient, clientLabel},
+			{jobapi.CheckPGWALLevel, walLevelLabel},
+			{jobapi.CheckPGReplication, replLabel},
+			{jobapi.CheckPGSummarizeWAL, summarizeLabel},
+			{jobapi.CheckPGTablespaces, tablespacesLabel},
+			{jobapi.CheckPGWALKeepSize, walKeepLabel},
+		} {
+			b.skip(check.key, check.label)
+		}
+		return
+	}
+
 	// 1. 服务端 PostgreSQL >= 17
 	if d.ServerMajor >= 17 {
 		detail := ""
@@ -194,7 +205,6 @@ func (pgPhysicalPreflight) evaluate(ctx context.Context, s *jobSvc, j *job_entit
 // PGClientInfo 内置 pg_basebackup 客户端检查结果
 type PGClientInfo struct {
 	Found       bool
-	Version     string
 	Major       int
 	SupportsInc bool
 	Err         string
@@ -234,17 +244,16 @@ func defaultPGClient(ctx context.Context) PGClientInfo {
 	version := strings.TrimSpace(string(verOut))
 	major, ok := parsePGBasebackupMajor(version)
 	if !ok {
-		return PGClientInfo{Found: true, Version: version, Err: fmt.Sprintf("无法解析 pg_basebackup 版本：%s", version)}
+		return PGClientInfo{Found: true, Err: fmt.Sprintf("无法解析 pg_basebackup 版本：%s", version)}
 	}
 	helpCmd := exec.CommandContext(ctx, "pg_basebackup", "--help")
 	helpCmd.Env = append(os.Environ(), "LC_ALL=C")
 	helpOut, err := helpCmd.CombinedOutput()
 	if err != nil {
-		return PGClientInfo{Found: true, Version: version, Major: major, Err: fmt.Sprintf("执行 pg_basebackup --help 失败：%v", err)}
+		return PGClientInfo{Found: true, Major: major, Err: fmt.Sprintf("执行 pg_basebackup --help 失败：%v", err)}
 	}
 	return PGClientInfo{
 		Found:       true,
-		Version:     version,
 		Major:       major,
 		SupportsInc: strings.Contains(string(helpOut), "--incremental"),
 	}

@@ -278,7 +278,7 @@ func TestJobControllerPostgresPhysical(t *testing.T) {
 		Tunnel: func(context.Context, int64, string) (string, func(), error) { return "127.0.0.1:54320", func() {}, nil },
 		Probes: func(string) (job_svc.Probe, error) { return probe, nil },
 		PGClient: func(context.Context) job_svc.PGClientInfo {
-			return job_svc.PGClientInfo{Found: true, Version: "pg_basebackup (PostgreSQL) 18.4", Major: 18, SupportsInc: true}
+			return job_svc.PGClientInfo{Found: true, Major: 18, SupportsInc: true}
 		},
 		OpenFS: func(context.Context, int64) (job_svc.Browser, func(), error) {
 			return fakeBrowser{}, func() {}, nil

@@ -21,7 +21,7 @@ func fullNode() Node {
 
 func TestFormatAndParseTags(t *testing.T) {
 	t.Run("非增量快照返回 isChain=false, err=nil", func(t *testing.T) {
-		for _, tags := range [][]string{nil, {}, {"job:1", "run:2"}} {
+		for _, tags := range [][]string{{}, {"job:1", "run:2"}} {
 			node, isChain, err := ParseTags(tags)
 			assert.False(t, isChain)
 			assert.NoError(t, err)

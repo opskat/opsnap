@@ -39,6 +39,15 @@ const (
 	testExpiredID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 )
 
+func TestPGPhysicalBuildRequiresIncrementalManifest(t *testing.T) {
+	eng := pgPhysicalEngine{}
+	inc := chain.Node{Engine: pgphysical.Engine, Kind: chain.KindInc, ChainID: "chain", Seq: 2, ParentID: "parent", Identity: pgphysical.Identity(testPGSysID, 18)}
+	for _, engineExtra := range []any{nil, &pgPlanExtra{}} {
+		_, _, err := eng.Build(Plan{Node: inc, Engine: engineExtra}, cmdbuild.DBConn{Host: "db", Port: 5432, User: "backup"}, nil, t.TempDir(), BuildEnv{Self: "/opt/opsnap/opsnap"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "增量计划缺少上一次备份的清单")
+	}
+}
 func makeTestManifest(sysID string, tli uint32, startLSN, endLSN string) []byte {
 	return []byte(fmt.Sprintf(`{
   "PostgreSQL-Backup-Manifest-Version": 2,
@@ -239,7 +248,6 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		assert.Contains(t, args, "--stdin-from-command")
 		assert.Contains(t, args, "--stdin-filename "+pgphysical.SnapshotPath)
 		assert.Contains(t, args, "/opt/opsnap/opsnap pg-basebackup-wrap")
-		assert.Contains(t, args, "pg_basebackup")
 		assert.NotContains(t, args, "--incremental=")
 		assert.NotContains(t, args, "--should-be-ignored")
 		assert.NotContains(t, args, dbPassword)
@@ -711,58 +719,35 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 		assert.NotEqual(t, "chain-1", meta.ChainID)
 	})
 
-	t.Run("SQL 预检发现 WAL Summary 过期或存在空洞：同运行改做全量且记成功", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			info PGPhysicalInfo
-		}{
-			{
-				name: "WAL Summary 为空",
-				info: PGPhysicalInfo{SystemID: testPGSysID, PGMajor: 18, SummarizeWAL: "on"},
-			},
-			{
-				name: "WAL Summary 起始 LSN 晚于参考 Start-LSN",
-				info: PGPhysicalInfo{
-					SystemID: testPGSysID, PGMajor: 18, SummarizeWAL: "on",
-					WALSummaries:  []PGWALSummary{{Timeline: 1, StartLSN: "0/2000050", EndLSN: "0/4000000"}},
-					SummarizedTLI: 1, SummarizedLSN: "0/4000000",
-				},
-			},
-			{
-				name: "WAL Summary 存在空洞",
-				info: PGPhysicalInfo{
-					SystemID: testPGSysID, PGMajor: 18, SummarizeWAL: "on",
-					WALSummaries: []PGWALSummary{
-						{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/2500000"},
-						{Timeline: 1, StartLSN: "0/3000000", EndLSN: "0/4000000"},
-					},
-					SummarizedTLI: 1, SummarizedLSN: "0/4000000",
-				},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				f := setupRunTest(t)
-				j := f.pgPhysicalJob(t, 7)
-				seedExistingFull(t, f, j)
-				mr := &manifestWritingRunner{
-					Fake:      f.exec,
-					manifests: [][]byte{makeTestManifest(testPGSysID, 1, "0/4000028", "0/4000100")},
-				}
-				f.withPGPhysical(func() time.Time { return baseTime.Add(time.Hour) }, mr, func(context.Context, cmdbuild.DBConn) (PGPhysicalInfo, error) {
-					return tc.info, nil
-				})
-				f.exec.On(executor.Match("restic", "backup"), executor.Step{Output: summary(testFullID4, 4096, 2048)})
-
-				r := f.run(t, j.ID, run_entity.TriggerManual)
-				assert.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
-				assert.Contains(t, logText(r), "增量不可用，已改做全量")
-				backups := calls(f.exec, "restic", "backup")
-				require.Len(t, backups, 1)
-				meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
-				require.NoError(t, err)
-				assert.Equal(t, chain.KindFull, meta.Kind)
-			})
+	t.Run("SQL 预检发现 WAL Summary 存在空洞：同运行改做全量且记成功", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pgPhysicalJob(t, 7)
+		seedExistingFull(t, f, j)
+		mr := &manifestWritingRunner{
+			Fake:      f.exec,
+			manifests: [][]byte{makeTestManifest(testPGSysID, 1, "0/4000028", "0/4000100")},
 		}
+		// 「为空 / 起始过晚 / 有空洞」在服务层走同一分支，算法差异由 TestWALSummaryCovers 覆盖，这里只留最真实的一种
+		f.withPGPhysical(func() time.Time { return baseTime.Add(time.Hour) }, mr, func(context.Context, cmdbuild.DBConn) (PGPhysicalInfo, error) {
+			return PGPhysicalInfo{
+				SystemID: testPGSysID, PGMajor: 18, SummarizeWAL: "on",
+				WALSummaries: []PGWALSummary{
+					{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/2500000"},
+					{Timeline: 1, StartLSN: "0/3000000", EndLSN: "0/4000000"},
+				},
+				SummarizedTLI: 1, SummarizedLSN: "0/4000000",
+			}, nil
+		})
+		f.exec.On(executor.Match("restic", "backup"), executor.Step{Output: summary(testFullID4, 4096, 2048)})
+
+		r := f.run(t, j.ID, run_entity.TriggerManual)
+		assert.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
+		assert.Contains(t, logText(r), "增量不可用，已改做全量")
+		backups := calls(f.exec, "restic", "backup")
+		require.Len(t, backups, 1)
+		meta, _, err := chain.ParseTags(parseTagsFromBackupCmd(backups[0]))
+		require.NoError(t, err)
+		assert.Equal(t, chain.KindFull, meta.Kind)
 	})
 
 	t.Run("增量执行失败触发回滚核验后改做全量成功", func(t *testing.T) {

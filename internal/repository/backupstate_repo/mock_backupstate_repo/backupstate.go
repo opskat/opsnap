@@ -41,20 +41,6 @@ func (m *MockBackupStateRepo) EXPECT() *MockBackupStateRepoMockRecorder {
 	return m.recorder
 }
 
-// DeleteByJob mocks base method.
-func (m *MockBackupStateRepo) DeleteByJob(ctx context.Context, jobID int64) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteByJob", ctx, jobID)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// DeleteByJob indicates an expected call of DeleteByJob.
-func (mr *MockBackupStateRepoMockRecorder) DeleteByJob(ctx, jobID any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteByJob", reflect.TypeOf((*MockBackupStateRepo)(nil).DeleteByJob), ctx, jobID)
-}
-
 // Latest mocks base method.
 func (m *MockBackupStateRepo) Latest(ctx context.Context, jobID int64) (*job_entity.JobBackupState, error) {
 	m.ctrl.T.Helper()

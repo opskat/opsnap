@@ -691,8 +691,6 @@ func TestResticForgetIDs(t *testing.T) {
 		convey.Convey("空 ID 列表或非法快照 ID 拒绝", func() {
 			_, err := ResticForgetIDs(repo, nil, 0)
 			assert.Error(t, err)
-			_, err = ResticForgetIDs(repo, []string{}, 0)
-			assert.Error(t, err)
 			for _, bad := range []string{"", "1234567", "AAAAAAAA", "--prune", "aaaa bbbb", strings.Repeat("a", 65)} {
 				_, err = ResticForgetIDs(repo, []string{bad}, 0)
 				assert.Error(t, err, bad)

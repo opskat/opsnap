@@ -18,8 +18,6 @@ type BackupStateRepo interface {
 	Save(ctx context.Context, s *job_entity.JobBackupState) error
 	// Latest 返回任务最近一次保存的状态；没有时返回 (nil, nil)
 	Latest(ctx context.Context, jobID int64) (*job_entity.JobBackupState, error)
-	// DeleteByJob 删除任务的全部状态
-	DeleteByJob(ctx context.Context, jobID int64) error
 	// ReencryptAll 用 fn 把每个状态的密文重新加密（主密钥轮换）
 	ReencryptAll(ctx context.Context, fn func(string) (string, error)) error
 }
@@ -47,7 +45,7 @@ func (r *backupStateRepo) Save(ctx context.Context, s *job_entity.JobBackupState
 
 func (r *backupStateRepo) Latest(ctx context.Context, jobID int64) (*job_entity.JobBackupState, error) {
 	ret := &job_entity.JobBackupState{}
-	err := db.Ctx(ctx).Where("job_id = ?", jobID).Order("id DESC").First(ret).Error
+	err := db.Ctx(ctx).Where("job_id = ?", jobID).First(ret).Error
 	if err != nil {
 		if db.RecordNotFound(err) {
 			return nil, nil
@@ -55,10 +53,6 @@ func (r *backupStateRepo) Latest(ctx context.Context, jobID int64) (*job_entity.
 		return nil, err
 	}
 	return ret, nil
-}
-
-func (r *backupStateRepo) DeleteByJob(ctx context.Context, jobID int64) error {
-	return db.Ctx(ctx).Where("job_id = ?", jobID).Delete(&job_entity.JobBackupState{}).Error
 }
 
 func (r *backupStateRepo) ReencryptAll(ctx context.Context, fn func(string) (string, error)) error {

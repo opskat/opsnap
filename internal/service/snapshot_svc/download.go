@@ -242,23 +242,14 @@ func archiveFilename(jobName string, sn *resticSnapshot, node chain.Node) string
 	return fmt.Sprintf("%s-%s-%d-%s.tar", clean, node.Kind, node.Seq, short)
 }
 
-// archivePathOf 返回增量快照在 restic 内的归档路径：优先取快照记录的归档路径，兜底为引擎登记的默认路径
+// archivePathOf 按顺序取第一个有效路径；快照没带路径时用引擎登记的默认路径
 func archivePathOf(sn *resticSnapshot, engine string) string {
-	want := "/" + engineArchivePath(engine)
-	for _, p := range sn.Paths {
-		if c, ok := cleanPath(p); ok && c == want {
-			return c
-		}
-	}
 	for _, p := range sn.Paths {
 		if c, ok := cleanPath(p); ok {
 			return c
 		}
-		if c, ok := cleanPath("/" + strings.TrimLeft(p, "/")); ok {
-			return c
-		}
 	}
-	return want
+	return "/" + engineArchivePath(engine)
 }
 
 // appendDump 把一个路径的 restic dump --archive tar 输出转写进 tw
