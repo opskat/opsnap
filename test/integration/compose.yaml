@@ -74,12 +74,11 @@ services:
     environment:
       POSTGRES_PASSWORD: ${IT_PG_PASSWORD:?}
       POSTGRES_INITDB_ARGS: "--locale=C.UTF-8 --encoding=UTF8"
-    # Debian bookworm（glibc）与 opsnap/runner 一致；补充内网 replication 连接规则、物理增量默认配置（写入 postgresql.conf 以允许 ALTER SYSTEM 覆盖）与自定义表空间测试目录
+    # Debian bookworm（glibc）与 opsnap/runner 一致；补充内网 replication 连接规则与物理增量默认配置（写入 postgresql.conf 以允许 ALTER SYSTEM 覆盖）
     entrypoint:
       - "sh"
       - "-c"
       - |
-        install -d -o postgres -g postgres -m 0700 /tmp/it-custom-ts
         cat <<'EOF' > /docker-entrypoint-initdb.d/10-replication-hba.sh
         #!/bin/sh
         set -eu
