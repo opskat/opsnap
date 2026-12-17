@@ -29,11 +29,13 @@ func TestFormatAndParseTags(t *testing.T) {
 		}
 	})
 
-	t.Run("只有 mode 标签、没有链字段时不算增量快照", func(t *testing.T) {
-		for _, mode := range []string{"logical", "pg-physical", "mysql-xtrabackup"} {
-			_, isChain, err := ParseTags([]string{"job:1", "mode:" + mode})
-			assert.False(t, isChain, mode)
-			assert.NoError(t, err, mode)
+	t.Run("只有 mode 标签、没有链字段：算增量快照但元数据损坏", func(t *testing.T) {
+		for _, mode := range []string{"pg-physical", "mysql-xtrabackup"} {
+			node, isChain, err := ParseTags([]string{"job:1", "mode:" + mode})
+			assert.True(t, isChain, mode, "带 mode 标签的快照不能被当成逻辑快照")
+			assert.False(t, node.Valid, mode)
+			assert.Error(t, err, mode)
+			assert.Equal(t, mode, node.Engine)
 		}
 	})
 

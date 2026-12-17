@@ -143,8 +143,9 @@ func ParseTags(tags []string) (Node, bool, error) {
 	for _, t := range tags {
 		switch {
 		case strings.HasPrefix(t, tagModePrefix):
+			// 带 mode: 标签就是增量快照；缺链字段按元数据损坏处理（标不可恢复、保留演算保守保护），不能当成逻辑快照
+			isChain = true
 			v := strings.TrimPrefix(t, tagModePrefix)
-			// 只有链字段（kind:/chain:/…）才说明这是增量快照；单独的 mode: 标签可能是其他用途的分组标记
 			setOnce(tagModePrefix, func() { node.Engine = v }, func() { node.Engine = "" }, "重复的 mode 标签")
 		case strings.HasPrefix(t, tagPrefixKind):
 			isChain = true

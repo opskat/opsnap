@@ -778,7 +778,7 @@ func TestPhysicalBrokenChainAndDamagedMetadata(t *testing.T) {
 	brokenTags := append([]string{fmt.Sprintf("job:%d", jobID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
 		Kind: chain.KindInc, ChainID: "chain-x", Seq: 2, ParentID: physFullID, Identity: "73999111222333/18"})...)
 	// 元数据损坏：只有 mode:pg-physical，缺少 kind/seq 等
-	damagedTags := []string{fmt.Sprintf("job:%d", jobID), "mode:pg-physical", "kind:inc", "chain:c1", "seq:2"}
+	damagedTags := []string{fmt.Sprintf("job:%d", jobID), "mode:pg-physical"}
 
 	snapsJSON := mustMarshalSnaps(t,
 		makeSnapObj(physBrokenID, t1, []string{"/" + pgphysical.SnapshotPath}, brokenTags, map[string]any{"data_added": 10, "total_bytes_processed": 100}),
@@ -880,7 +880,7 @@ func TestPhysicalDownloadAndCheckDownload(t *testing.T) {
 		Kind: chain.KindFull, ChainID: "c1", Seq: 1, Identity: "123456/18"})...)
 	incTags := append([]string{fmt.Sprintf("job:%d", jobID)}, chain.FormatTags(chain.Node{Engine: "pg-physical",
 		Kind: chain.KindInc, ChainID: "c1", Seq: 2, ParentID: physFullID, Identity: "123456/18"})...)
-	damagedTags := []string{fmt.Sprintf("job:%d", jobID), "mode:pg-physical", "kind:inc", "chain:c1", "seq:2"}
+	damagedTags := []string{fmt.Sprintf("job:%d", jobID), "mode:pg-physical"}
 	logicalTags := []string{fmt.Sprintf("job:%d", jobID)}
 
 	snapsJSON := mustMarshalSnaps(t,
