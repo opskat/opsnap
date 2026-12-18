@@ -1,10 +1,10 @@
 import * as React from "react";
-import { Check, CircleDashed, Copy, Loader2, Lock, X } from "lucide-react";
+import { Check, CircleDashed, Copy, Loader2, Lock, TriangleAlert, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FormError, Mono, Sheet, useCopy } from "@/components/bits";
 import type { JobCheck, JobTestResult } from "@/lib/api";
-import { scheduleText, sourceSummary, type JobForm } from "@/lib/jobs";
-import { retentionSentence } from "@/lib/retention";
+import { isIncremental, scheduleText, sourceSummary, type JobForm } from "@/lib/jobs";
+import { chainRetentionSentence, retentionSentence } from "@/lib/retention";
 import { cn } from "@/lib/utils";
 
 /** 连接测试的状态；结果只对生成它的那份配置（sig）有效 */
@@ -49,6 +49,7 @@ export function JobSummary({
   onCancel: () => void;
 }) {
   const src = sourceSummary(form, serverName);
+  const incremental = isIncremental(form);
   return (
     <aside aria-label="摘要" className="xl:sticky xl:top-8 xl:self-start">
       <Sheet className="overflow-hidden">
@@ -65,7 +66,9 @@ export function JobSummary({
             </span>
           </SummaryRow>
           <SummaryRow k="计划">{scheduleText(form.schedule)}</SummaryRow>
-          <SummaryRow k="保留">{retentionSentence(form.retention, estimate)}</SummaryRow>
+          <SummaryRow k="保留">
+            {incremental ? chainRetentionSentence(form.retention) : retentionSentence(form.retention, estimate)}
+          </SummaryRow>
         </dl>
 
         <div className="border-t border-line p-5">
@@ -105,12 +108,15 @@ function TestResults({ test, stale }: { test: TestState; stale: boolean }) {
 
   const checks = test.result.checks ?? [];
   const bad = checks.filter((c) => !c.ok).length;
+  const warnings = checks.filter((c) => c.ok && c.warning).length;
   return (
     <>
       <div className="mb-3 flex items-center justify-between">
         <span className="text-[13px] font-medium">连接测试</span>
-        <span className={cn("text-xs font-medium", test.result.ok ? "text-ok" : "text-fail")}>
-          {test.result.ok ? "全部通过" : `${bad} 项未通过`}
+        <span
+          className={cn("text-xs font-medium", !test.result.ok ? "text-fail" : warnings > 0 ? "text-warn" : "text-ok")}
+        >
+          {!test.result.ok ? `${bad} 项未通过` : warnings > 0 ? `通过，${warnings} 项警告` : "全部通过"}
         </span>
       </div>
       <ul className="mb-4 flex flex-col gap-2 text-[13px]" aria-live="polite">
@@ -125,17 +131,32 @@ function TestResults({ test, stale }: { test: TestState; stale: boolean }) {
 
 function CheckRow({ c }: { c: JobCheck }) {
   const [copied, copy] = useCopy();
-  const state = c.ok ? "ok" : c.skipped ? "skipped" : "fail";
+  // 警告态（ok + warning）不阻断整体结果，但要用黄色醒目提醒
+  const state = !c.ok ? (c.skipped ? "skipped" : "fail") : c.warning ? "warn" : "ok";
   return (
     <li className="flex gap-2">
       <span className="mt-0.5 shrink-0">
         {state === "ok" && <Check className="size-4 text-ok" aria-label="通过" />}
+        {state === "warn" && <TriangleAlert className="size-4 text-warn" aria-label="警告" />}
         {state === "fail" && <X className="size-4 text-fail" aria-label="未通过" />}
         {state === "skipped" && <CircleDashed className="size-4 text-ink-3" aria-label="已跳过" />}
       </span>
       <span className={cn("min-w-0", state === "skipped" && "text-ink-3")}>
         {c.label}
-        {c.reason && <span className={cn("block", state === "fail" ? "text-fail" : "text-xs")}>{c.reason}</span>}
+        {c.reason && (
+          <span
+            className={cn(
+              "block",
+              state === "fail"
+                ? "text-fail"
+                : state === "warn"
+                  ? "mt-1 rounded bg-warn-wash px-2 py-1 text-warn"
+                  : "text-xs"
+            )}
+          >
+            {c.reason}
+          </span>
+        )}
         {c.fix && (
           <span className="mt-1 flex items-start gap-1 rounded bg-sunken px-2 py-1">
             <code className="min-w-0 flex-1 font-mono text-[11.5px] break-all text-ink select-text">{c.fix}</code>

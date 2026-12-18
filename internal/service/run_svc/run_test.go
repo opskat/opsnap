@@ -36,6 +36,7 @@ import (
 	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/pkg/sshconn/sshconntest"
 	"github.com/opskat/opsnap/internal/repository/alert_repo"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 	"github.com/opskat/opsnap/internal/repository/credential_repo"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 	"github.com/opskat/opsnap/internal/repository/notify_repo"
@@ -100,6 +101,7 @@ func (l *fakeLister) list(_ context.Context, _ *job_entity.Job, addr string) ([]
 }
 
 type fixture struct {
+	t       *testing.T
 	ctx     context.Context
 	db      *gorm.DB
 	svc     *runSvc
@@ -128,6 +130,7 @@ func setupRunTest(t *testing.T) *fixture {
 
 	db.SetDefault(gdb)
 	job_repo.RegisterJob(job_repo.NewJob())
+	backupstate_repo.RegisterBackupState(backupstate_repo.NewBackupState())
 	repo_repo.RegisterRepo(repo_repo.NewRepo())
 	server_repo.RegisterServer(server_repo.NewServer())
 	credential_repo.RegisterCredential(credential_repo.NewCredential())
@@ -137,7 +140,7 @@ func setupRunTest(t *testing.T) *fixture {
 	notify_repo.RegisterNotify(notify_repo.NewNotify())
 
 	f := &fixture{
-		db: gdb, ctx: db.WithContextDB(context.Background(), gdb),
+		t: t, db: gdb, ctx: db.WithContextDB(context.Background(), gdb),
 		exec: executor.NewFake(), notify: &fakeNotify{}, lister: &fakeLister{},
 		dataDir: t.TempDir(), mount: t.TempDir(),
 	}
@@ -295,6 +298,15 @@ func codeOf(t *testing.T, err error) int {
 func TestDatabaseRunSuccess(t *testing.T) {
 	f := setupRunTest(t)
 	j := f.mysqlJob(t)
+	// 让 forget 阶段看到一个已过期快照和一个最新快照，验证链感知演算后按 ID 删除
+	now := time.Now().UTC()
+	jt := fmt.Sprintf("job:%d", j.ID)
+	snapsJSON := "[" + strings.Join([]string{
+		makeSnapJSON("1111aaaa2222bbbb", now.Add(-40*24*time.Hour), nil, []string{"/mysql/orders.sql"}, []string{jt}),
+		makeSnapJSON("a1b2c3d4", now, nil, []string{"/mysql/orders.sql"}, []string{jt}),
+		makeSnapJSON("e5f6a7b8", now, nil, []string{"/mysql/users.sql"}, []string{jt}),
+	}, ",") + "]"
+	f.exec.On(executor.Match("restic", "snapshots"), executor.Step{Output: snapsJSON})
 	f.exec.On(executor.Match("restic", "backup"),
 		executor.Step{Output: summary("a1b2c3d4", 1000, 400)},
 		executor.Step{Output: summary("e5f6a7b8", 500, 100)})
@@ -332,21 +344,17 @@ func TestDatabaseRunSuccess(t *testing.T) {
 		assert.NotContains(t, args, repoKey)
 	}
 
-	// forget 只针对本任务的标签，保留参数来自保留规则
+	// forget 经 retention.Evaluate 演算后只按快照 ID 删除过期快照，且带上 --retry-lock
 	forgets := calls(f.exec, "restic", "forget")
 	require.Len(t, forgets, 1)
-	want, err := j.Retention().ForgetArgs()
-	require.NoError(t, err)
-	assert.Equal(t, []string{"forget", "--compression", "auto", "--json", "--tag", fmt.Sprintf("job:%d", j.ID)}, forgets[0].Args[:6])
-	// 撞锁时先自己等一会儿，再放弃并延后
-	assert.Equal(t, append(slices.Clone(want), "--retry-lock", "5m0s"), forgets[0].Args[6:])
+	assert.Equal(t, []string{"forget", "--compression", "auto", "--json", "--retry-lock", "5m0s", "--", "1111aaaa2222bbbb"}, forgets[0].Args)
 
-	// 顺序：预检（snapshots）→ 导出 → forget → 刷新存储位置统计（替身的 stats 没有输出，刷新到此为止）
+	// 顺序：预检（snapshots）→ 导出 → 清理前查询 snapshots → 按 ID forget → 刷新存储位置统计
 	order := make([]string, 0, len(f.exec.Calls()))
 	for _, c := range f.exec.Calls() {
 		order = append(order, c.Name+" "+c.Args[0])
 	}
-	assert.Equal(t, []string{"restic snapshots", "restic backup", "restic backup", "restic forget", "restic stats"}, order)
+	assert.Equal(t, []string{"restic snapshots", "restic backup", "restic backup", "restic snapshots", "restic forget", "restic stats"}, order)
 
 	assert.Equal(t, []notify_entity.EventType{notify_entity.EventSuccess}, f.notify.types())
 	ev := f.notify.last()
@@ -672,17 +680,17 @@ func TestFilesRun(t *testing.T) {
 }
 
 func TestClearMirrorSetting(t *testing.T) {
-	for _, clear := range []bool{true, false} {
-		t.Run(fmt.Sprintf("备份后清空=%v", clear), func(t *testing.T) {
+	for _, shouldClear := range []bool{true, false} {
+		t.Run(fmt.Sprintf("备份后清空=%v", shouldClear), func(t *testing.T) {
 			f := setupRunTest(t)
-			f.setting(t, func(s *setting_entity.Setting) { s.ClearMirrorAfterBackup = clear })
+			f.setting(t, func(s *setting_entity.Setting) { s.ClearMirrorAfterBackup = shouldClear })
 			_, srvID := f.sshServer(t)
 			j := f.filesJob(t, srvID)
 			f.exec.On(executor.Match("restic", "backup"), executor.Step{Output: summary("abcdef01", 1, 1)})
 			r := f.run(t, j.ID, run_entity.TriggerManual)
 			require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
 			_, err := os.Stat(filepath.Join(f.dataDir, "mirror", fmt.Sprint(j.ID)))
-			assert.Equal(t, clear, os.IsNotExist(err), "err=%v", err)
+			assert.Equal(t, shouldClear, os.IsNotExist(err), "err=%v", err)
 		})
 	}
 
@@ -997,8 +1005,16 @@ func TestAttentionAndRecover(t *testing.T) {
 	f.run(t, bad.ID, run_entity.TriggerManual)
 	// 有警告：快照已生成，清理旧快照失败
 	warn := f.addJob(t, &job_entity.Job{Name: "warn", SourceType: job_entity.SourceRedis, ConnMode: job_entity.ConnDirect, DBHost: "h", DBPort: 3})
+	warnNow := time.Now().UTC()
+	warnTag := fmt.Sprintf("job:%d", warn.ID)
 	f.exec.On(func(c cmdbuild.Cmd) bool {
-		return c.Name == "restic" && c.Args[0] == "forget" && strings.Contains(strings.Join(c.Args, " "), fmt.Sprintf("job:%d", warn.ID))
+		return c.Name == "restic" && c.Args[0] == "snapshots" && strings.Contains(strings.Join(c.Args, " "), warnTag)
+	}, executor.Step{Output: "[" + strings.Join([]string{
+		makeSnapJSON("dead0001dead0001", warnNow.Add(-40*24*time.Hour), nil, []string{"/redis/dump.rdb"}, []string{warnTag}),
+		makeSnapJSON("aaaaaaaa", warnNow, nil, []string{"/redis/dump.rdb"}, []string{warnTag}),
+	}, ",") + "]"})
+	f.exec.On(func(c cmdbuild.Cmd) bool {
+		return c.Name == "restic" && c.Args[0] == "forget" && slices.Contains(c.Args, "dead0001dead0001")
 	}, executor.Step{ExitCode: 1})
 	require.Equal(t, run_entity.StatusWarning, f.run(t, warn.ID, run_entity.TriggerManual).Status)
 	// 太久没有成功：从未运行过，创建时间是 1970 年
@@ -1182,15 +1198,24 @@ func staleThenSuccess(t *testing.T, afterFailure bool) {
 const lockedOutput = `{"message_type":"exit_error","code":11,"message":"unable to create lock in backend: repository is already locked by PID 19886 on d205a9da5ff2 by opsnap (UID 10001, GID 10001)\nlock was created at 2026-10-22 02:46:16 (3m16.920046952s ago)\nstorage id 971016f8\nthe ` + "`unlock`" + ` command can be used to remove stale locks"}`
 
 func TestForgetRepoLocked(t *testing.T) {
-	// 每次运行都要先有一个完整的快照，否则会在导出阶段就失败
-	backupOK := func(f *fixture) {
+	// 每次运行都要先有一个完整的快照，且仓库里有一份已过期快照以触发 forget 删除
+	setupWithExpired := func(f *fixture, j *job_entity.Job) {
+		now := time.Now().UTC()
+		jt := fmt.Sprintf("job:%d", j.ID)
+		f.exec.On(func(c cmdbuild.Cmd) bool {
+			return c.Name == "restic" && len(c.Args) > 0 && c.Args[0] == "snapshots" && strings.Contains(strings.Join(c.Args, " "), "run:")
+		}, executor.Step{Output: "[]"})
+		f.exec.On(executor.Match("restic", "snapshots"), executor.Step{Output: "[" + strings.Join([]string{
+			makeSnapJSON("1111aaaa2222bbbb", now.Add(-40*24*time.Hour), nil, []string{"/redis/dump.rdb"}, []string{jt}),
+			makeSnapJSON("ab12cd34", now, nil, []string{"/redis/dump.rdb"}, []string{jt}),
+		}, ",") + "]"})
 		f.exec.On(executor.Match("restic", "backup"), executor.Step{Output: summary("ab12cd34", 1, 1)})
 	}
 
 	t.Run("撞锁：运行成功、步骤已跳过、原因是人话、任务打上待清理", func(t *testing.T) {
 		f := setupRunTest(t)
-		backupOK(f)
 		j := f.addJob(t, &job_entity.Job{SourceType: job_entity.SourceRedis, ConnMode: job_entity.ConnDirect, DBHost: "h", DBPort: 1})
+		setupWithExpired(f, j)
 		f.exec.On(executor.Match("restic", "forget"), executor.Step{ExitCode: 11, Output: lockedOutput})
 
 		r := f.run(t, j.ID, run_entity.TriggerManual)
@@ -1230,8 +1255,8 @@ func TestForgetRepoLocked(t *testing.T) {
 
 	t.Run("再次撞锁不覆盖首次延后的时间", func(t *testing.T) {
 		f := setupRunTest(t)
-		backupOK(f)
 		j := f.addJob(t, &job_entity.Job{SourceType: job_entity.SourceRedis, ConnMode: job_entity.ConnDirect, DBHost: "h", DBPort: 1})
+		setupWithExpired(f, j)
 		f.exec.On(executor.Match("restic", "forget"), executor.Step{ExitCode: 11, Output: lockedOutput})
 		require.NoError(t, job_repo.Job().SetForgetPending(f.ctx, j.ID, 1000, ""))
 
@@ -1244,8 +1269,8 @@ func TestForgetRepoLocked(t *testing.T) {
 
 	t.Run("被锁以外的失败仍是有警告并需要处理", func(t *testing.T) {
 		f := setupRunTest(t)
-		backupOK(f)
 		j := f.addJob(t, &job_entity.Job{SourceType: job_entity.SourceRedis, ConnMode: job_entity.ConnDirect, DBHost: "h", DBPort: 1})
+		setupWithExpired(f, j)
 		f.exec.On(executor.Match("restic", "forget"), executor.Step{ExitCode: 1, Output: `{"message_type":"exit_error","code":1,"message":"wrong password"}`})
 
 		r := f.run(t, j.ID, run_entity.TriggerManual)
@@ -1262,8 +1287,8 @@ func TestForgetRepoLocked(t *testing.T) {
 
 	t.Run("停止时撞锁不回落成延后：整次运行失败并回滚快照", func(t *testing.T) {
 		f := setupRunTest(t)
-		backupOK(f)
 		j := f.addJob(t, &job_entity.Job{SourceType: job_entity.SourceRedis, ConnMode: job_entity.ConnDirect, DBHost: "h", DBPort: 1})
+		setupWithExpired(f, j)
 		// 第一次 forget 卡住直到被停止，第二次是回滚时的删除
 		f.exec.On(executor.Match("restic", "forget"), executor.Step{Block: true}, executor.Step{ExitCode: 0})
 
@@ -1303,6 +1328,12 @@ func TestForgetDeferredAfterCleanupCleared(t *testing.T) {
 	j := f.addJob(t, &job_entity.Job{SourceType: job_entity.SourceRedis, ConnMode: job_entity.ConnDirect, DBHost: "h", DBPort: 1})
 	// 运行开始时任务上已有锚点（运行里读到的任务带着它）
 	require.NoError(t, job_repo.Job().SetForgetPending(f.ctx, j.ID, 1000, ""))
+	now := time.Now().UTC()
+	jt := fmt.Sprintf("job:%d", j.ID)
+	f.exec.On(executor.Match("restic", "snapshots"), executor.Step{Output: "[" + strings.Join([]string{
+		makeSnapJSON("1111aaaa2222bbbb", now.Add(-40*24*time.Hour), nil, []string{"/redis/dump.rdb"}, []string{jt}),
+		makeSnapJSON("ab12cd34", now, nil, []string{"/redis/dump.rdb"}, []string{jt}),
+	}, ",") + "]"})
 	f.exec.On(executor.Match("restic", "backup"), executor.Step{Output: summary("ab12cd34", 1, 1)})
 	f.exec.On(executor.Match("restic", "forget"), executor.Step{ExitCode: 11, Output: lockedOutput})
 	runner := &clearingRunner{Fake: f.exec, clear: func() {

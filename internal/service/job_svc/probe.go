@@ -57,6 +57,28 @@ type Probe interface {
 	Diagnose(ctx context.Context, t Target) Diagnosis
 }
 
+// PGPhysicalDiagnosis PostgreSQL 物理模式的前置连接诊断结果。
+// Reach 非空表示连不上，Auth 非空表示认证失败；两者都为空时其余字段填充服务端实测值。
+type PGPhysicalDiagnosis struct {
+	Reach              *ProbeError
+	Auth               *ProbeError
+	ServerMajor        int
+	ServerVersion      string
+	WALLevel           string
+	HasReplicationRole bool
+	ReplicationConnErr string   // 建立 replication=true 连接失败时的原因，空串表示成功
+	SummarizeWAL       string   // "on" | "off" | ""（PG < 17）
+	CustomTablespaces  []string // 除 pg_default、pg_global 外的自定义表空间名
+	WALKeepSizeMB      int      // pg_settings.wal_keep_size（单位 MB）；-1 表示未知（PG < 13）
+	WALKeepSizeDisplay string   // 展示值，例如 "0"、"2GB"
+	QueryErr           string   // 查询服务端参数时的意外错误
+}
+
+// PGPhysicalProbe PostgreSQL 物理备份的专属前置检查接口
+type PGPhysicalProbe interface {
+	DiagnosePGPhysical(ctx context.Context, t Target) PGPhysicalDiagnosis
+}
+
 // ProbeFor 按数据源类型取得探测实现
 type ProbeFor func(sourceType string) (Probe, error)
 
@@ -97,6 +119,14 @@ func fixCommand(sourceType, user string, missing []string) string {
 }
 
 func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+
+// pgHBAUser pg_hba.conf 的用户字段：含空白或引号时用双引号包裹
+func pgHBAUser(s string) string {
+	if s == "" || strings.ContainsAny(s, " \t\"") {
+		return quoteIdent(s)
+	}
+	return s
+}
 
 // asProbeError 把驱动错误归类
 func asProbeError(ctx context.Context, err error) *ProbeError {

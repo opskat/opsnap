@@ -83,22 +83,24 @@ type OpenFS func(ctx context.Context, serverID int64) (Browser, func(), error)
 
 // Deps 外部依赖，测试里替换
 type Deps struct {
-	Now    func() time.Time
-	Tunnel Tunnel
-	Probes ProbeFor
-	OpenFS OpenFS
+	Now      func() time.Time
+	Tunnel   Tunnel
+	Probes   ProbeFor
+	OpenFS   OpenFS
+	PGClient func(ctx context.Context) PGClientInfo
 }
 
 type jobSvc struct {
-	now    func() time.Time
-	tunnel Tunnel
-	probes ProbeFor
-	openFS OpenFS
+	now      func() time.Time
+	tunnel   Tunnel
+	probes   ProbeFor
+	openFS   OpenFS
+	pgClient func(ctx context.Context) PGClientInfo
 }
 
 // NewJob 创建任务服务；Deps 中为空的项使用真实实现
 func NewJob(d Deps) JobSvc {
-	s := &jobSvc{now: d.Now, tunnel: d.Tunnel, probes: d.Probes, openFS: d.OpenFS}
+	s := &jobSvc{now: d.Now, tunnel: d.Tunnel, probes: d.Probes, openFS: d.OpenFS, pgClient: d.PGClient}
 	if s.now == nil {
 		s.now = time.Now
 	}
@@ -110,6 +112,9 @@ func NewJob(d Deps) JobSvc {
 	}
 	if s.openFS == nil {
 		s.openFS = sshOpenFS
+	}
+	if s.pgClient == nil {
+		s.pgClient = defaultPGClient
 	}
 	return s
 }
@@ -418,8 +423,13 @@ func (s *jobSvc) newViewer(ctx context.Context) (*viewer, error) {
 }
 
 func (v *viewer) item(j *job_entity.Job) *jobapi.Item {
+	backupMode := j.BackupMode
+	if backupMode == "" {
+		backupMode = job_entity.BackupModeLogical
+	}
+	fullIntervalDays := j.FullIntervalDays
 	it := &jobapi.Item{
-		ID: j.ID, Name: j.Name, SourceType: j.SourceType,
+		ID: j.ID, Name: j.Name, SourceType: j.SourceType, BackupMode: backupMode,
 		ServerID: j.ServerID, ServerName: v.servers[j.ServerID], ConnMode: j.ConnMode,
 		DBHost: j.DBHost, DBPort: j.DBPort, DBUser: j.DBUser, DBPassword: secret.Mask(j.DBPassword),
 		Databases: nonNil(j.Databases), AllDatabases: j.AllDatabases, AuthDB: j.AuthDB,
@@ -430,7 +440,8 @@ func (v *viewer) item(j *job_entity.Job) *jobapi.Item {
 			Preset: j.RetentionPreset, Days: j.RetentionDays, Weeks: j.RetentionWeeks, Months: j.RetentionMonths,
 		},
 		Advanced: jobapi.AdvancedInput{
-			TimeoutSec: j.TimeoutSec, BandwidthKbps: j.BandwidthKbps, Compression: j.Compression, ExtraArgs: nonNil(j.ExtraArgs),
+			TimeoutSec: j.TimeoutSec, BandwidthKbps: j.BandwidthKbps, Compression: j.Compression,
+			ExtraArgs: nonNil(j.ExtraArgs), FullIntervalDays: &fullIntervalDays,
 		},
 		Paused:    j.Paused,
 		Attention: v.needAttend[j.ID],

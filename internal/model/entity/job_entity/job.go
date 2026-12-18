@@ -26,6 +26,18 @@ const (
 	SourceFiles    = "files"
 )
 
+// 备份方式
+const (
+	BackupModeLogical     = "logical"     // 逻辑导出（默认）
+	BackupModeIncremental = "incremental" // 增量备份（整集群，由该数据源的增量引擎执行）
+)
+
+// incrementalEngines 每种数据源可用的增量引擎；任务选了 incremental 备份方式时按数据源在这里查引擎，
+// 没有登记的数据源不支持增量。引擎名同时写在快照标签 mode:<engine> 上（见 internal/pkg/chain）。
+var incrementalEngines = map[string]string{
+	SourcePostgres: "pg-physical",
+}
+
 // 连接方式
 const (
 	ConnSSH    = "ssh"    // 经 SSH 服务器，数据库地址是从该服务器上看的
@@ -48,6 +60,10 @@ const (
 	MaxTimeoutSec = 7 * 24 * 60 * 60
 	// DefaultMongoAuthDB MongoDB 认证库的默认值
 	DefaultMongoAuthDB = "admin"
+	// DefaultFullIntervalDays 增量备份默认全量间隔（天）
+	DefaultFullIntervalDays = 7
+	// MaxFullIntervalDays 增量备份全量间隔上限（天）
+	MaxFullIntervalDays = 365
 
 	maxNameLen  = 64
 	maxListLen  = 200
@@ -60,6 +76,8 @@ type Job struct {
 	ID         int64  `gorm:"column:id;primaryKey;autoIncrement"`
 	Name       string `gorm:"column:name;not null"`
 	SourceType string `gorm:"column:source_type;not null"`
+	// BackupMode 备份方式：logical（默认）或 incremental
+	BackupMode string `gorm:"column:backup_mode;not null"`
 
 	// ServerID 经 SSH 连接数据库或备份文件时使用的服务器
 	ServerID     int64    `gorm:"column:server_id;not null"`
@@ -87,10 +105,11 @@ type Job struct {
 	RetentionWeeks  int    `gorm:"column:retention_weeks;not null"`
 	RetentionMonths int    `gorm:"column:retention_months;not null"`
 
-	TimeoutSec    int      `gorm:"column:timeout_sec;not null"`
-	BandwidthKbps int      `gorm:"column:bandwidth_kbps;not null"`
-	Compression   string   `gorm:"column:compression;not null"`
-	ExtraArgs     []string `gorm:"column:extra_args;serializer:json;not null"`
+	TimeoutSec       int      `gorm:"column:timeout_sec;not null"`
+	BandwidthKbps    int      `gorm:"column:bandwidth_kbps;not null"`
+	Compression      string   `gorm:"column:compression;not null"`
+	ExtraArgs        []string `gorm:"column:extra_args;serializer:json;not null"`
+	FullIntervalDays int      `gorm:"column:full_interval_days;not null"`
 
 	Paused     bool  `gorm:"column:paused;not null"`
 	Createtime int64 `gorm:"column:createtime"`
@@ -124,6 +143,19 @@ func IsDatabase(t string) bool {
 // IsFiles 数据源是否是文件（目录备份）
 func IsFiles(t string) bool {
 	return t == SourceFiles
+}
+
+// IsIncremental 是否是增量备份任务
+func (j *Job) IsIncremental() bool {
+	return j != nil && j.BackupMode == BackupModeIncremental && j.IncrementalEngine() != ""
+}
+
+// IncrementalEngine 返回任务使用的增量引擎名（例如 pg-physical）；不是增量任务或该数据源没有引擎时为空
+func (j *Job) IncrementalEngine() string {
+	if j == nil || j.BackupMode != BackupModeIncremental {
+		return ""
+	}
+	return incrementalEngines[j.SourceType]
 }
 
 // HasDatabaseList 数据源是否有可勾选的库列表（Redis 整个实例导出）
@@ -222,6 +254,7 @@ func (j *Job) ValidateConfig() FieldErrors {
 	if j.Name == "" || len([]rune(j.Name)) > maxNameLen {
 		add("name", "名称不能为空，且不超过 64 个字")
 	}
+	j.validateBackupMode(add)
 	switch {
 	case IsDatabase(j.SourceType):
 		j.validateDatabase(add)
@@ -283,7 +316,7 @@ func (j *Job) validateDatabase(add func(field, msg string)) {
 	if strings.ContainsAny(j.DBUser, "\r\n") {
 		add("db_user", "数据库用户不能含换行")
 	}
-	if HasDatabaseList(j.SourceType) {
+	if HasDatabaseList(j.SourceType) && !j.IsIncremental() {
 		if j.AllDatabases {
 			if len(j.Databases) > 0 {
 				add("databases", "选了「全部，含以后新建」就不要再勾选具体的库")
@@ -349,6 +382,18 @@ func (j *Job) validateFiles(add func(field, msg string)) {
 	}
 }
 
+func (j *Job) validateBackupMode(add func(field, msg string)) {
+	switch j.BackupMode {
+	case "", BackupModeLogical:
+	case BackupModeIncremental:
+		if _, ok := incrementalEngines[j.SourceType]; !ok {
+			add("backup_mode", "这种数据源不支持增量备份")
+		}
+	default:
+		add("backup_mode", "备份方式须是 logical 或 incremental")
+	}
+}
+
 func (j *Job) validateAdvanced(add func(field, msg string)) {
 	if j.TimeoutSec < MinTimeoutSec || j.TimeoutSec > MaxTimeoutSec {
 		add("advanced.timeout_sec", "超时须在 1 分钟到 7 天之间")
@@ -361,13 +406,18 @@ func (j *Job) validateAdvanced(add func(field, msg string)) {
 	default:
 		add("advanced.compression", "压缩须是 auto、max 或 off")
 	}
-	if len(j.ExtraArgs) > maxExtraLen {
-		add("advanced.extra_args", fmt.Sprintf("附加参数最多 %d 个", maxExtraLen))
+	if j.FullIntervalDays < 0 || j.FullIntervalDays > MaxFullIntervalDays {
+		add("advanced.full_interval_days", "全量间隔须在 0 到 365 天之间")
 	}
-	for _, a := range j.ExtraArgs {
-		if strings.TrimSpace(a) == "" || strings.ContainsAny(a, "\r\n\x00") || len(a) > maxItemLen {
-			add("advanced.extra_args", "附加参数不能为空，也不能含换行")
-			break
+	if !j.IsIncremental() {
+		if len(j.ExtraArgs) > maxExtraLen {
+			add("advanced.extra_args", fmt.Sprintf("附加参数最多 %d 个", maxExtraLen))
+		}
+		for _, a := range j.ExtraArgs {
+			if strings.TrimSpace(a) == "" || strings.ContainsAny(a, "\r\n\x00") || len(a) > maxItemLen {
+				add("advanced.extra_args", "附加参数不能为空，也不能含换行")
+				break
+			}
 		}
 	}
 }

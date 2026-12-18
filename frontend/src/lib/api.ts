@@ -41,6 +41,7 @@ export const ErrorCode = {
   SnapshotRepoLocked: 11602,
   SnapshotReadFailed: 11603,
   SnapshotNotDatabase: 11604,
+  SnapshotChainNoExports: 11605,
 } as const;
 
 /** 读取错误里可展示的说明 */
@@ -524,6 +525,8 @@ export interface SFTPHostKey {
 
 export type JobSourceType = "mysql" | "postgres" | "redis" | "mongodb" | "files";
 export type JobConnMode = "ssh" | "direct";
+/** PostgreSQL 备份方式：逻辑导出（默认）| 物理增量（整集群） */
+export type JobBackupMode = "logical" | "incremental";
 export type ScheduleKind = "hourly" | "6h" | "daily" | "weekly" | "cron";
 export type JobCompression = "auto" | "max" | "off";
 
@@ -548,11 +551,18 @@ export interface JobAdvanced {
   bandwidth_kbps: number;
   compression: JobCompression | "";
   extra_args: string[] | null;
+  /**
+   * PostgreSQL 物理备份的全量间隔天数（0–365）。请求未传默认 7，显式传 0 表示只首次全量、之后一直增量；
+   * 响应总是具体值
+   */
+  full_interval_days?: number | null;
 }
 /** 提交的任务配置；新建、修改、测试、读库都带这一组字段 */
 export interface JobInput {
   name: string;
   source_type: JobSourceType;
+  /** 省略或空表示逻辑导出；物理增量只对 PostgreSQL 有效 */
+  backup_mode?: JobBackupMode;
   server_id: number;
   conn_mode: JobConnMode;
   db_host: string;
@@ -638,11 +648,26 @@ export interface JobPathsResult {
   reason_label: string;
   message: string;
 }
-export type JobCheckKey = "ssh" | "db_reach" | "db_auth" | "db_privs" | "paths" | "repo";
+export type JobCheckKey =
+  | "ssh"
+  | "db_reach"
+  | "db_auth"
+  | "db_privs"
+  | "pg_version"
+  | "pg_client"
+  | "pg_wal_level"
+  | "pg_replication"
+  | "pg_summarize_wal"
+  | "pg_tablespaces"
+  | "pg_wal_keep_size"
+  | "paths"
+  | "repo";
 export interface JobCheck {
   key: JobCheckKey;
   label: string;
   ok: boolean;
+  /** ok 为 true 且 warning 为 true 时是警告态：能继续用，但不把整体结果置为失败 */
+  warning: boolean;
   /** 前面的检查失败，这一项没有执行 */
   skipped: boolean;
   reason: string;
@@ -711,24 +736,80 @@ export type JobListFilter = "all" | "attention" | "paused";
 
 // ---- 快照 internal/api/snapshot ----
 
-/** 被保留的原因，对应保留规则的 最近、每天、每周、每月 */
-export type SnapshotReason = "last" | "daily" | "weekly" | "monthly";
+/** 被保留的原因，对应保留规则的 最近、每天、每周、每月、被后续增量依赖 */
+export type SnapshotReason = "last" | "daily" | "weekly" | "monthly" | "dependency";
+/** 增量快照的备份类型；元数据损坏无法判定时为空字符串 */
+export type SnapshotChainKind = "full" | "inc" | "";
+/** 增量恢复链上的单个节点，按全量到目标增量顺序排列 */
+export interface SnapshotChainNode {
+  /** 完整快照 ID */
+  id: string;
+  short_id: string;
+  kind: SnapshotChainKind;
+  /** 链内序号：全量为 1，增量为 2、3… */
+  seq: number;
+  /** Unix 秒 */
+  time: number;
+  /** 恢复时间点，Unix 秒 */
+  restore_time: number;
+  /** 可下载归档大小（字节）；-1 表示未知 */
+  archive_size: number;
+  /** 本节点在快照内的归档路径，下载时作为 path 参数 */
+  path: string;
+  /** 服务端生成的唯一 .tar 下载文件名 */
+  filename: string;
+}
+/** 增量快照的链信息、恢复点、可恢复状态与恢复步骤 */
+export interface SnapshotChain {
+  kind: SnapshotChainKind;
+  chain_id: string;
+  seq: number;
+  parent_id: string;
+  /** 产生这条链的增量引擎名，例如 pg-physical */
+  engine: string;
+  /** 引擎定义的集群身份（例如 PostgreSQL 的 system_id/主版本），与链上所有节点一致 */
+  identity: string;
+  /** 该备份对应的恢复时间点，Unix 秒 */
+  restore_time: number;
+  /** 本节点可下载归档大小（字节）；-1 表示未知 */
+  archive_size: number;
+  /** 本节点在快照内的归档路径，下载时作为 path 参数 */
+  path: string;
+  /** 本节点的服务端下载文件名 */
+  filename: string;
+  /** 祖先链是否完整可恢复 */
+  recoverable: boolean;
+  /** 不可恢复时缺失或异常的环节说明；可恢复时为空 */
+  broken_reason: string;
+  /** 恢复该时间点所需的有序快照节点（从全量到当前快照）；断链时仅包含现存片段 */
+  chain: SnapshotChainNode[];
+  /** 可复制的物理恢复步骤与命令；不可恢复时为空 */
+  restore_command: string;
+}
 export interface SnapshotItem {
   /** 完整快照 ID */
   id: string;
   short_id: string;
   /** Unix 秒 */
   time: number;
-  /** 文件任务是镜像目录，数据库任务是导出文件 */
+  /** 文件任务是镜像目录，数据库任务是导出文件或引擎归档 */
   paths: string[];
   run_id: number;
   /** 这次新增的数据量；未知为 -1 */
   bytes_added: number;
   reasons: SnapshotReason[];
+  /** 增量备份快照的链详情；非增量快照为空 */
+  chain?: SnapshotChain | null;
 }
 export interface SnapshotList {
   job_name: string;
   source_type: JobSourceType;
+  /** 任务当前的备份方式；旧版后端或缺失时视为逻辑导出 */
+  backup_mode?: JobBackupMode;
+  /** 增量模式的全量间隔天数；0 表示只首次全量 */
+  full_interval_days?: number;
+  /** 任务使用的增量引擎名；非增量任务为空 */
+  incremental_engine?: string;
   snapshots: SnapshotItem[];
 }
 export interface SnapshotEntry {

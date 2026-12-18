@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,14 +20,19 @@ const pgDB = "inventory"
 
 func pgConnect(t testing.TB, host, db string) *pgx.Conn {
 	t.Helper()
+	return pgConnectAt(t, host, 5432, db)
+}
+
+func pgConnectAt(t testing.TB, host string, port int, db string) *pgx.Conn {
+	t.Helper()
 	cfg, err := pgx.ParseConfig("")
 	check(t, err, "PostgreSQL 连接参数")
-	cfg.Host, cfg.Port, cfg.User, cfg.Database = host, 5432, "postgres", db
+	cfg.Host, cfg.Port, cfg.User, cfg.Database = host, uint16(port), "postgres", db
 	cfg.Password = env(t, "IT_PG_PASSWORD")
 	cfg.RuntimeParams["TimeZone"] = "UTC"
 	cfg.ConnectTimeout = 5 * time.Second
 	var conn *pgx.Conn
-	waitFor(t, "PostgreSQL "+host, 4*time.Minute, func(ctx context.Context) error {
+	waitFor(t, fmt.Sprintf("PostgreSQL %s:%d", host, port), 4*time.Minute, func(ctx context.Context) error {
 		c, err := pgx.ConnectConfig(ctx, cfg)
 		if err != nil {
 			return err
@@ -36,6 +42,92 @@ func pgConnect(t testing.TB, host, db string) *pgx.Conn {
 	})
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	return conn
+}
+
+// pgSetSystemParam 通过 ALTER SYSTEM 修改可重载参数并等待 pg_reload_conf 生效。
+func pgSetSystemParam(t testing.TB, host, name, value string) {
+	t.Helper()
+	if !isSimplePGIdent(name) {
+		t.Fatalf("非法的 PostgreSQL 参数名：%q", name)
+	}
+	c := pgConnect(t, host, "postgres")
+	quoted := strings.ReplaceAll(value, "'", "''")
+	pgExec(t, c,
+		fmt.Sprintf("ALTER SYSTEM SET %s = '%s'", name, quoted),
+		"SELECT pg_reload_conf()",
+	)
+	waitFor(t, fmt.Sprintf("PostgreSQL 参数 %s=%s 生效", name, value), 30*time.Second, func(ctx context.Context) error {
+		var cur string
+		if err := c.QueryRow(ctx, "SHOW "+name).Scan(&cur); err != nil {
+			return err
+		}
+		if strings.EqualFold(cur, value) || (value == "0" && (cur == "0" || cur == "0MB" || cur == "0kB")) {
+			return nil
+		}
+		return fmt.Errorf("当前 %s=%q，等待变为 %q", name, cur, value)
+	})
+}
+
+// pgResetSystemParam 通过 ALTER SYSTEM RESET 恢复参数默认值并等待配置重载完成。
+func pgResetSystemParam(t testing.TB, host, name string) {
+	t.Helper()
+	if !isSimplePGIdent(name) {
+		t.Fatalf("非法的 PostgreSQL 参数名：%q", name)
+	}
+	c := pgConnect(t, host, "postgres")
+	var before time.Time
+	check(t, c.QueryRow(context.Background(), "SELECT pg_conf_load_time()").Scan(&before), "读取 pg_conf_load_time")
+	pgExec(t, c,
+		"ALTER SYSTEM RESET "+name,
+		"SELECT pg_reload_conf()",
+	)
+	waitFor(t, fmt.Sprintf("PostgreSQL 参数 %s 重置生效", name), 30*time.Second, func(ctx context.Context) error {
+		var cur time.Time
+		if err := c.QueryRow(ctx, "SELECT pg_conf_load_time()").Scan(&cur); err != nil {
+			return err
+		}
+		if cur.After(before) {
+			return nil
+		}
+		return fmt.Errorf("配置尚未重载（pg_conf_load_time=%s）", cur)
+	})
+}
+
+// pgWaitWALSummaryReady 执行一次 CHECKPOINT 并等待 PostgreSQL 18 的 WAL Summarizer 覆盖至最新检查点 redo LSN。
+func pgWaitWALSummaryReady(t testing.TB, host string) {
+	t.Helper()
+	c := pgConnect(t, host, "postgres")
+	pgExec(t, c, "CHECKPOINT")
+	var targetLSN string
+	check(t, c.QueryRow(context.Background(), "SELECT redo_lsn::text FROM pg_control_checkpoint()").Scan(&targetLSN), "读取 redo_lsn")
+	waitFor(t, "PostgreSQL WAL Summary 覆盖 "+targetLSN, 60*time.Second, func(ctx context.Context) error {
+		var ready bool
+		err := c.QueryRow(ctx, `SELECT
+			COALESCE(summarizer_pid, 0) > 0
+			AND summarized_lsn IS NOT NULL
+			AND summarized_lsn >= $1::pg_lsn
+			AND EXISTS (SELECT 1 FROM pg_available_wal_summaries() WHERE end_lsn >= $1::pg_lsn)
+		FROM pg_get_wal_summarizer_state()`, targetLSN).Scan(&ready)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return fmt.Errorf("WAL Summary 尚未追上 %s", targetLSN)
+		}
+		return nil
+	})
+}
+
+func isSimplePGIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func pgExec(t testing.TB, c *pgx.Conn, stmts ...string) {
@@ -140,7 +232,13 @@ func restorePostgres(t testing.TB, dump []byte) {
 // pgContent 库的语义内容：每张表按行文本排序的全部行、视图与函数定义、序列位置
 func pgContent(t testing.TB, host string) map[string][]string {
 	t.Helper()
-	c := pgConnect(t, host, pgDB)
+	return pgContentAt(t, host, 5432)
+}
+
+// pgContentAt 从指定主机与端口读取 inventory 库的全部语义内容（供临时恢复实例校验复用）
+func pgContentAt(t testing.TB, host string, port int) map[string][]string {
+	t.Helper()
+	c := pgConnectAt(t, host, port, pgDB)
 	out := map[string][]string{}
 	tables := pgStrings(t, c, `SELECT table_schema || '.' || table_name || ':' || table_type FROM information_schema.tables
 		WHERE table_schema NOT IN ('pg_catalog','information_schema') ORDER BY 1`)

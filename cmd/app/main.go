@@ -19,11 +19,13 @@ import (
 	"github.com/cago-frame/cago/server/mux"
 
 	"github.com/opskat/opsnap/internal/api"
+	"github.com/opskat/opsnap/internal/pkg/pgphysical"
 	"github.com/opskat/opsnap/internal/pkg/rsh"
 	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/internal/repository/admin_repo"
 	"github.com/opskat/opsnap/internal/repository/alert_repo"
 	"github.com/opskat/opsnap/internal/repository/apikey_repo"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 	"github.com/opskat/opsnap/internal/repository/credential_repo"
 	"github.com/opskat/opsnap/internal/repository/job_repo"
 	"github.com/opskat/opsnap/internal/repository/masterkey_repo"
@@ -76,13 +78,23 @@ func plannedRuns(from, to time.Time) ([]overview_svc.PlannedRun, error) {
 	return out, nil
 }
 
-// subcommand 处理隐藏子命令。rsh 由运行引擎经 rsync -e 启动，把 rsync 的远端通道接到 opsnap 主进程里
-// 已建立的 SSH 连接上（见 internal/pkg/rsh），它不读取主密钥，也不接触任何凭据。
+// subcommand 处理隐藏子命令：
+//   - rsh：由运行引擎经 rsync -e 启动，把 rsync 远端通道接到主进程已建立的 SSH 连接上（见 internal/pkg/rsh）
+//   - pg-basebackup-wrap：由运行引擎经 restic --stdin-from-command 启动，流式转发 pg_basebackup tar 输出并截获 backup_manifest（见 internal/pkg/pgphysical）
+//
+// 两者都在解析服务参数和加载主密钥前分发，不读取主密钥。
 func subcommand(args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) (int, bool) {
-	if len(args) > 1 && args[1] == rsh.Subcommand {
-		return rsh.Main(getenv, args[2:], stdin, stdout, stderr), true
+	if len(args) <= 1 {
+		return 0, false
 	}
-	return 0, false
+	switch args[1] {
+	case rsh.Subcommand:
+		return rsh.Main(getenv, args[2:], stdin, stdout, stderr), true
+	case pgphysical.Subcommand:
+		return pgphysical.Main(getenv, args[2:], stdin, stdout, stderr), true
+	default:
+		return 0, false
+	}
 }
 
 // run 启动服务并阻塞到退出。缺少主密钥时在读取配置、创建数据目录之前直接返回错误。
@@ -116,6 +128,7 @@ func run(ctx context.Context, getenv func(string) string, configFile string) err
 	credential_repo.RegisterCredential(credential_repo.NewCredential())
 	repo_repo.RegisterRepo(repo_repo.NewRepo())
 	job_repo.RegisterJob(job_repo.NewJob())
+	backupstate_repo.RegisterBackupState(backupstate_repo.NewBackupState())
 	run_repo.RegisterRun(run_repo.NewRun())
 	alert_repo.RegisterAlert(alert_repo.NewAlert())
 	// 任务数用于服务器与存储位置的删除拒绝和列表计数

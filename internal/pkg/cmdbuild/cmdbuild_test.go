@@ -574,3 +574,127 @@ func TestCmdSecrets(t *testing.T) {
 		"password: SECRET-mongo", "SECRET-token",
 	}, c.Secrets())
 }
+
+func TestPgBasebackup(t *testing.T) {
+	convey.Convey("pg_basebackup 物理备份命令构建", t, func() {
+		conn := DBConn{Host: "10.0.0.8", Port: 5432, User: "replicator", Password: secDB}
+
+		convey.Convey("全量物理备份：tar 标准输出、不压缩、fetch WAL、spread 检查点、带清单校验和、LC_ALL=C 且密码仅走 PGPASSWORD", func() {
+			c, err := PgBasebackup(PgBasebackupSpec{Conn: conn})
+			require.NoError(t, err)
+			assert.Equal(t, "pg_basebackup", c.Name)
+			assert.Contains(t, c.Args, "--host=10.0.0.8")
+			assert.Contains(t, c.Args, "--port=5432")
+			assert.Contains(t, c.Args, "--username=replicator")
+			assert.Contains(t, c.Args, "--no-password")
+			assert.True(t, hasSeq(c.Args, "-F", "t"))
+			assert.True(t, hasSeq(c.Args, "-D", "-"))
+			assert.True(t, hasSeq(c.Args, "-X", "fetch"))
+			assert.Contains(t, c.Args, "--compress=none")
+			assert.Contains(t, c.Args, "--checkpoint=spread")
+			assert.Contains(t, c.Args, "--manifest-checksums=CRC32C")
+			for _, a := range c.Args {
+				assert.False(t, strings.HasPrefix(a, "--incremental"), "全量备份不应带 --incremental")
+			}
+			v, ok := envValue(c, "LC_ALL")
+			assert.True(t, ok)
+			assert.Equal(t, "C", v)
+			v, ok = envValue(c, "PGPASSWORD")
+			assert.True(t, ok)
+			assert.Equal(t, secDB, v)
+			assert.Equal(t, []string{secDB}, c.Secrets())
+			assertNoSecretInArgs(t, c)
+		})
+
+		convey.Convey("增量物理备份：携带 --incremental 参数且密码仍仅走环境变量", func() {
+			c, err := PgBasebackup(PgBasebackupSpec{
+				Conn:                conn,
+				IncrementalManifest: "/tmp/opsnap-run-1/prev.manifest",
+			})
+			require.NoError(t, err)
+			assert.Contains(t, c.Args, "--incremental=/tmp/opsnap-run-1/prev.manifest")
+			v, ok := envValue(c, "LC_ALL")
+			assert.True(t, ok)
+			assert.Equal(t, "C", v)
+			v, ok = envValue(c, "PGPASSWORD")
+			assert.True(t, ok)
+			assert.Equal(t, secDB, v)
+			assertNoSecretInArgs(t, c)
+		})
+
+		convey.Convey("无密码无用户时仍固定 LC_ALL=C 且不传空 PGPASSWORD", func() {
+			c, err := PgBasebackup(PgBasebackupSpec{Conn: DBConn{Host: "127.0.0.1", Port: 15432}})
+			require.NoError(t, err)
+			_, hasPwd := envValue(c, "PGPASSWORD")
+			assert.False(t, hasPwd)
+			v, ok := envValue(c, "LC_ALL")
+			assert.True(t, ok)
+			assert.Equal(t, "C", v)
+			for _, a := range c.Args {
+				assert.False(t, strings.HasPrefix(a, "--username="))
+			}
+		})
+
+		convey.Convey("检查点模式支持 fast，非法值拒绝", func() {
+			c, err := PgBasebackup(PgBasebackupSpec{Conn: conn, Checkpoint: "fast"})
+			require.NoError(t, err)
+			assert.Contains(t, c.Args, "--checkpoint=fast")
+			_, err = PgBasebackup(PgBasebackupSpec{Conn: conn, Checkpoint: "turbo"})
+			assert.Error(t, err)
+		})
+
+		convey.Convey("非法连接参数或非绝对增量清单路径报错", func() {
+			_, err := PgBasebackup(PgBasebackupSpec{Conn: DBConn{Port: 5432}})
+			assert.Error(t, err)
+			_, err = PgBasebackup(PgBasebackupSpec{Conn: DBConn{Host: "-h", Port: 5432}})
+			assert.Error(t, err)
+			_, err = PgBasebackup(PgBasebackupSpec{Conn: DBConn{Host: "127.0.0.1", Port: 0}})
+			assert.Error(t, err)
+			_, err = PgBasebackup(PgBasebackupSpec{Conn: conn, IncrementalManifest: "relative/manifest"})
+			assert.Error(t, err)
+			_, err = PgBasebackup(PgBasebackupSpec{Conn: conn, IncrementalManifest: "--bad"})
+			assert.Error(t, err)
+		})
+	})
+}
+
+func TestResticForgetIDs(t *testing.T) {
+	convey.Convey("restic forget 按快照 ID 删除", t, func() {
+		repo := localRepo()
+		id1 := "aaaaaaaa11112222"
+		id2 := "bbbbbbbb33334444"
+
+		convey.Convey("不带重试锁时长", func() {
+			c, err := ResticForgetIDs(repo, []string{id1, id2}, 0)
+			require.NoError(t, err)
+			assert.Equal(t, "restic", c.Name)
+			assert.Equal(t, "forget", c.Args[0])
+			assert.Contains(t, c.Args, "--json")
+			assert.NotContains(t, c.Args, "--retry-lock")
+			assert.NotContains(t, c.Args, "--tag")
+			assert.NotContains(t, c.Args, "--prune")
+			assert.Equal(t, []string{"--", id1, id2}, c.Args[len(c.Args)-3:])
+			assertNoSecretInArgs(t, c)
+		})
+
+		convey.Convey("带重试锁时长与仓库全局参数", func() {
+			r := repo
+			r.Compression = CompressionAuto
+			c, err := ResticForgetIDs(r, []string{id1}, 5*time.Minute)
+			require.NoError(t, err)
+			assert.True(t, hasSeq(c.Args, "--compression", "auto"))
+			assert.True(t, hasSeq(c.Args, "--retry-lock", "5m0s"))
+			assert.Equal(t, []string{"--", id1}, c.Args[len(c.Args)-2:])
+			assertNoSecretInArgs(t, c)
+		})
+
+		convey.Convey("空 ID 列表或非法快照 ID 拒绝", func() {
+			_, err := ResticForgetIDs(repo, nil, 0)
+			assert.Error(t, err)
+			for _, bad := range []string{"", "1234567", "AAAAAAAA", "--prune", "aaaa bbbb", strings.Repeat("a", 65)} {
+				_, err = ResticForgetIDs(repo, []string{bad}, 0)
+				assert.Error(t, err, bad)
+			}
+		})
+	})
+}

@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/opskat/opsnap/internal/api/snapshot"
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
+	"github.com/opskat/opsnap/internal/pkg/chain"
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/code"
 )
@@ -147,13 +149,20 @@ func (s *snapshotSvc) checkPath(ctx context.Context, a *access, id, p string, mu
 	return i18n.NewError(ctx, code.SnapshotPathNotFound)
 }
 
-// rawFile 数据库导出：按存储的格式原样输出，gz 为 true 时压缩成 .gz
+// rawFile 数据库导出：按存储的格式原样输出，gz 为 true 时压缩成 .gz。
+// 增量快照的归档路径会由服务端重新生成唯一 .tar 文件名，避免同一条链上多个快照重名。
 func (s *snapshotSvc) rawFile(ctx context.Context, a *access, sn *resticSnapshot, p string, gz bool, begin func(Meta) io.Writer) (bool, error) {
 	cmd, err := cmdbuild.ResticDump(a.repo, sn.ID, p, "")
 	if err != nil {
 		return false, i18n.NewError(ctx, code.SnapshotPathNotFound)
 	}
 	meta := Meta{Filename: path.Base(p), ContentType: "application/octet-stream"}
+	if node, isChain, _ := chain.ParseTags(sn.Tags); isChain && p == archivePathOf(sn, node.Engine) {
+		meta = Meta{
+			Filename:    archiveFilename(a.job.Name, sn, node),
+			ContentType: "application/x-tar",
+		}
+	}
 	if gz {
 		meta.Filename += ".gz"
 		meta.ContentType = "application/gzip"
@@ -203,9 +212,8 @@ func (s *snapshotSvc) tarGz(ctx context.Context, a *access, sn *resticSnapshot, 
 	return true, nil
 }
 
-// archiveName 下载文件名：<任务名>-<快照短 ID>.tar.gz
-func archiveName(jobName string, sn *resticSnapshot) string {
-	short := sn.short()
+// sanitizeFilenamePart 清理任务名中不可用于文件名的控制字符和路径分隔符
+func sanitizeFilenamePart(jobName string) string {
 	clean := strings.Map(func(r rune) rune {
 		if r < 0x20 || strings.ContainsRune(`/\:*?"<>|`, r) {
 			return '_'
@@ -213,9 +221,35 @@ func archiveName(jobName string, sn *resticSnapshot) string {
 		return r
 	}, strings.TrimSpace(jobName))
 	if clean == "" {
-		clean = "snapshot"
+		return "snapshot"
 	}
-	return clean + "-" + short + ".tar.gz"
+	return clean
+}
+
+// archiveName 下载文件名：<任务名>-<快照短 ID>.tar.gz
+func archiveName(jobName string, sn *resticSnapshot) string {
+	return sanitizeFilenamePart(jobName) + "-" + sn.short() + ".tar.gz"
+}
+
+// archiveFilename 生成增量快照的唯一 .tar 下载文件名：
+// <任务名>-<full|inc>-<seq>-<短ID>.tar；元数据损坏时兜底为 <任务名>-archive-<短ID>.tar。
+func archiveFilename(jobName string, sn *resticSnapshot, node chain.Node) string {
+	clean := sanitizeFilenamePart(jobName)
+	short := sn.short()
+	if !node.Valid {
+		return clean + "-archive-" + short + ".tar"
+	}
+	return fmt.Sprintf("%s-%s-%d-%s.tar", clean, node.Kind, node.Seq, short)
+}
+
+// archivePathOf 按顺序取第一个有效路径；快照没带路径时用引擎登记的默认路径
+func archivePathOf(sn *resticSnapshot, engine string) string {
+	for _, p := range sn.Paths {
+		if c, ok := cleanPath(p); ok {
+			return c
+		}
+	}
+	return "/" + engineArchivePath(engine)
 }
 
 // appendDump 把一个路径的 restic dump --archive tar 输出转写进 tw

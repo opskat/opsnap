@@ -246,3 +246,107 @@ func TestJobControllerForgetPending(t *testing.T) {
 	require.Len(t, list.List, 1)
 	assert.Equal(t, int64(1000), list.List[0].ForgetPendingAt)
 }
+
+type fakePGProbe struct {
+	diag job_svc.PGPhysicalDiagnosis
+}
+
+func (fakePGProbe) ListDatabases(context.Context, job_svc.Target) ([]job_svc.Database, error) {
+	return nil, nil
+}
+func (fakePGProbe) Diagnose(context.Context, job_svc.Target) job_svc.Diagnosis {
+	return job_svc.Diagnosis{}
+}
+func (p fakePGProbe) DiagnosePGPhysical(context.Context, job_svc.Target) job_svc.PGPhysicalDiagnosis {
+	return p.diag
+}
+
+func TestJobControllerPostgresPhysical(t *testing.T) {
+	ctx, testMux, base := setupJobTest(t)
+	probe := &fakePGProbe{
+		diag: job_svc.PGPhysicalDiagnosis{
+			ServerMajor:        18,
+			ServerVersion:      "18.6",
+			WALLevel:           "replica",
+			HasReplicationRole: true,
+			SummarizeWAL:       "on",
+			WALKeepSizeMB:      0,
+			WALKeepSizeDisplay: "0",
+		},
+	}
+	job_svc.RegisterJob(job_svc.NewJob(job_svc.Deps{
+		Tunnel: func(context.Context, int64, string) (string, func(), error) { return "127.0.0.1:54320", func() {}, nil },
+		Probes: func(string) (job_svc.Probe, error) { return probe, nil },
+		PGClient: func(context.Context) job_svc.PGClientInfo {
+			return job_svc.PGClientInfo{Found: true, Major: 18, SupportsInc: true}
+		},
+		OpenFS: func(context.Context, int64) (job_svc.Browser, func(), error) {
+			return fakeBrowser{}, func() {}, nil
+		},
+	}))
+
+	// 创建逻辑 PG 任务，未传 full_interval_days 默认 7
+	pgIn := jobapi.JobInput{
+		Name: "pg-app", SourceType: jobapi.SourcePostgres,
+		ServerID: base.ServerID, ConnMode: jobapi.ConnSSH,
+		DBHost: "127.0.0.1", DBPort: 5432, DBUser: "backup", DBPassword: "pw",
+		Databases: []string{"app"},
+		RepoID:    base.RepoID,
+		Schedule:  base.Schedule,
+		Retention: base.Retention,
+		Advanced:  jobapi.AdvancedInput{ExtraArgs: []string{"--no-owner"}},
+	}
+	created := &jobapi.CreateResponse{}
+	require.NoError(t, testMux.Do(ctx, jobapi.NewCreateRequest(&pgIn), created))
+	assert.Equal(t, jobapi.BackupModeLogical, created.BackupMode)
+	require.NotNil(t, created.Advanced.FullIntervalDays)
+	assert.Equal(t, 7, *created.Advanced.FullIntervalDays)
+
+	// 切换物理模式并显式传 full_interval_days=0，保留原库列表与附加参数
+	zero := 0
+	pgPhys := pgIn
+	pgPhys.BackupMode = jobapi.BackupModeIncremental
+	pgPhys.Databases = nil
+	pgPhys.Advanced.ExtraArgs = nil
+	pgPhys.Advanced.FullIntervalDays = &zero
+	upd := &jobapi.UpdateResponse{}
+	require.NoError(t, testMux.Do(ctx, jobapi.NewUpdateRequest(created.ID, &pgPhys), upd))
+	assert.Equal(t, jobapi.BackupModeIncremental, upd.BackupMode)
+	require.NotNil(t, upd.Advanced.FullIntervalDays)
+	assert.Equal(t, 0, *upd.Advanced.FullIntervalDays)
+	assert.Equal(t, []string{"app"}, upd.Databases)
+	assert.Equal(t, []string{"--no-owner"}, upd.Advanced.ExtraArgs)
+
+	// 测试物理连接：wal_keep_size=0 返回警告态且不阻断 OK
+	testResp := &jobapi.TestResponse{}
+	require.NoError(t, testMux.Do(ctx, jobapi.NewTestRequest(created.ID, &pgPhys), testResp))
+	assert.True(t, testResp.OK)
+	var foundWarn bool
+	for _, c := range testResp.Checks {
+		if c.Key == jobapi.CheckPGWALKeepSize {
+			foundWarn = true
+			assert.True(t, c.OK)
+			assert.True(t, c.Warning)
+			assert.Contains(t, c.Fix, "wal_keep_size")
+		}
+	}
+	assert.True(t, foundWarn)
+
+	// 非 PostgreSQL 提交 physical 报 11401 [backup_mode]
+	badMode := base
+	badMode.BackupMode = jobapi.BackupModeIncremental
+	err := testMux.Do(ctx, jobapi.NewCreateRequest(&badMode), &jobapi.CreateResponse{})
+	var he *httputils.Error
+	require.ErrorAs(t, err, &he)
+	assert.Equal(t, code.JobFieldInvalid, he.Code)
+	assert.Contains(t, he.Msg, "[backup_mode] ")
+
+	// 全量间隔越界报 11401 [advanced.full_interval_days]
+	badDays := 366
+	pgBadDays := pgPhys
+	pgBadDays.Advanced.FullIntervalDays = &badDays
+	err = testMux.Do(ctx, jobapi.NewUpdateRequest(created.ID, &pgBadDays), &jobapi.UpdateResponse{})
+	require.ErrorAs(t, err, &he)
+	assert.Equal(t, code.JobFieldInvalid, he.Code)
+	assert.Contains(t, he.Msg, "[advanced.full_interval_days] ")
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/opskat/opsnap/internal/api/snapshot"
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
+	"github.com/opskat/opsnap/internal/pkg/chain"
 	"github.com/opskat/opsnap/internal/pkg/cmdbuild"
 	"github.com/opskat/opsnap/internal/pkg/code"
 )
@@ -140,6 +141,9 @@ func (s *snapshotSvc) exports(ctx context.Context, req *snapshot.ExportsRequest)
 	sn, err := s.resolve(ctx, a, req.SID)
 	if err != nil {
 		return nil, err
+	}
+	if _, isChain, _ := chain.ParseTags(sn.Tags); isChain {
+		return nil, i18n.NewError(ctx, code.SnapshotChainNoExports)
 	}
 	nodes, err := s.ls(ctx, a, sn.ID, "")
 	if err != nil {

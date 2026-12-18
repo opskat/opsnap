@@ -20,6 +20,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/opskat/opsnap/internal/model/entity/run_entity"
+	"github.com/opskat/opsnap/internal/pkg/pgphysical"
 	"github.com/opskat/opsnap/internal/pkg/secret"
 	"github.com/opskat/opsnap/migrations"
 )
@@ -95,7 +96,8 @@ func TestRunWithSecretKey(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			_ = err
 		case <-time.After(15 * time.Second):
 			t.Error("服务未在超时内退出")
 		}
@@ -187,5 +189,15 @@ func TestRshSubcommand(t *testing.T) {
 		assert.False(t, ok)
 		_, ok = subcommand([]string{"opsnap"}, envWith(nil), nil, io.Discard, io.Discard)
 		assert.False(t, ok)
+	})
+}
+
+func TestPgPhysicalSubcommand(t *testing.T) {
+	t.Run("opsnap 物理备份包装子命令在主密钥检查前分发", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		code, ok := subcommand([]string{"opsnap", pgphysical.Subcommand}, envWith(nil), strings.NewReader(""), &out, &errOut)
+		assert.True(t, ok)
+		assert.NotEqual(t, 0, code)
+		assert.NotEmpty(t, errOut.String())
 	})
 }

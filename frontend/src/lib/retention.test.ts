@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_COUNT,
   estimateSnapshots,
+  chainRetentionSentence,
   retentionCounts,
   retentionSentence,
   timelineMarks,
@@ -107,5 +108,17 @@ describe("timelineMarks", () => {
       expect(Math.max(...marks.map((m) => m.x))).toBe(100);
       expect(Math.min(...marks.map((m) => m.x))).toBeGreaterThanOrEqual(0);
     }
+  });
+});
+
+describe("增量备份：保留说明不估算固定快照数", () => {
+  it("7 天、30 天仍按时间窗口说", () => {
+    expect(chainRetentionSentence(rule("7d"))).toBe("最近 7 天的全部备份");
+    expect(chainRetentionSentence(rule("30d"))).toBe("最近 30 天的全部备份");
+  });
+
+  it("长期和自定义只给最早保留到的时刻，不给快照数", () => {
+    expect(chainRetentionSentence(rule("long"))).toBe("长期，最早 6 个月前");
+    expect(chainRetentionSentence(rule("custom", 14, 8))).toBe("自定义规则，最早 8 周前");
   });
 });

@@ -85,11 +85,12 @@ var zhCN = map[int]string{
 	RunNotRunning:       "这次运行已经结束",
 	RunStopNotConfirmed: "停止运行需要二次确认",
 
-	SnapshotNotFound:     "快照不存在，可能已被保留规则清理",
-	SnapshotPathNotFound: "快照里没有所选路径，请刷新后重新选择",
-	SnapshotRepoLocked:   "仓库被其他进程锁住（可能正在备份或维护），请稍后再试；确认没有进程在用后可在存储位置里解除锁",
-	SnapshotReadFailed:   "读取快照失败：%s",
-	SnapshotNotDatabase:  "这个任务不是数据库任务，没有导出文件",
+	SnapshotNotFound:       "快照不存在，可能已被保留规则清理",
+	SnapshotPathNotFound:   "快照里没有所选路径，请刷新后重新选择",
+	SnapshotRepoLocked:     "仓库被其他进程锁住（可能正在备份或维护），请稍后再试；确认没有进程在用后可在存储位置里解除锁",
+	SnapshotReadFailed:     "读取快照失败：%s",
+	SnapshotNotDatabase:    "这个任务不是数据库任务，没有导出文件",
+	SnapshotChainNoExports: "增量快照不支持按库导出，请改用恢复链步骤逐个下载归档并恢复",
 
 	OverviewWindowInvalid: "时间线窗口只能是 7d 或 30d",
 

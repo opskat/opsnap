@@ -5,7 +5,14 @@ import { SnapshotsPage } from "./snapshots";
 import { renderPage } from "@/test/render";
 import { PINNED_NOW_SEC, pinClock } from "@/test/clock";
 import { fail, mockApi, ok } from "@/test/api-mock";
-import { ErrorCode, type JobItem, type SnapshotEntry, type SnapshotItem } from "@/lib/api";
+import {
+  ErrorCode,
+  type JobItem,
+  type SnapshotEntry,
+  type SnapshotItem,
+  type SnapshotChain,
+  type SnapshotChainNode,
+} from "@/lib/api";
 
 const NOW = PINNED_NOW_SEC;
 pinClock();
@@ -230,6 +237,267 @@ describe("快照页：文件快照", () => {
     expect(await screen.findByText("old.txt")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /下载所选/ })).toBeDisabled();
     expect(api.find("GET", `/jobs/1/snapshots/${SID_B}/files`)).toHaveLength(1);
+  });
+});
+
+describe("快照页：物理快照", () => {
+  const PG_JOB_ID = 3;
+  const FULL_ID = "f".repeat(64);
+  const INC1_ID = "1".repeat(64);
+  const INC2_ID = "2".repeat(64);
+
+  const fullFile = "订单库-full-1-ffffffff.tar";
+  const inc1File = "订单库-inc-2-11111111.tar";
+  const inc2File = "订单库-inc-3-22222222.tar";
+
+  const FULL_RESTORE = ["mkdir -p ./pg-restore/data", `tar -xf '${fullFile}' -C ./pg-restore/data`].join("\n");
+  const CHAIN_RESTORE = [
+    "# 注意：以下步骤仅恢复到所选快照的备份完成时间点，不能恢复到两次备份之间的任意时刻。",
+    `tar -xf '${fullFile}' -C ./pg-restore/step-1`,
+    "pg_combinebackup -o ./pg-restore/data \\",
+    "  ./pg-restore/step-1 ./pg-restore/step-2 ./pg-restore/step-3",
+  ].join("\n");
+
+  function node(over: Partial<SnapshotChainNode> = {}): SnapshotChainNode {
+    return {
+      id: FULL_ID,
+      short_id: "ffffffff",
+      kind: "full",
+      seq: 1,
+      time: NOW - 200000,
+      restore_time: NOW - 200000,
+      archive_size: 100 * 1024 ** 3,
+      path: "/postgres/physical.tar",
+      filename: fullFile,
+      ...over,
+    };
+  }
+
+  function info(over: Partial<SnapshotChain> = {}): SnapshotChain {
+    return {
+      kind: "inc",
+      chain_id: "chain-a",
+      seq: 2,
+      parent_id: "f".repeat(64),
+      engine: "pg-physical",
+      identity: "7000000000000000000/18",
+      restore_time: NOW - 7200,
+      archive_size: 5 * 1024 ** 3,
+      path: "/postgres/physical.tar",
+      filename: inc1File,
+      recoverable: true,
+      broken_reason: "",
+      chain: [],
+      restore_command: CHAIN_RESTORE,
+      ...over,
+    };
+  }
+
+  function chainNodes(): SnapshotChainNode[] {
+    return [
+      node(),
+      node({
+        id: INC1_ID,
+        short_id: "11111111",
+        kind: "inc",
+        seq: 2,
+        time: NOW - 90000,
+        restore_time: NOW - 88000,
+        archive_size: 20 * 1024 ** 3,
+        filename: inc1File,
+      }),
+      node({
+        id: INC2_ID,
+        short_id: "22222222",
+        kind: "inc",
+        seq: 3,
+        time: NOW - 3600,
+        restore_time: NOW - 7200,
+        archive_size: 5 * 1024 ** 3,
+        filename: inc2File,
+      }),
+    ];
+  }
+
+  function chainSnapshots(): SnapshotItem[] {
+    const [full, inc1, inc2] = chainNodes();
+    return [
+      snap({
+        id: INC2_ID,
+        short_id: "22222222",
+        time: NOW - 3600,
+        paths: ["/postgres/physical.tar"],
+        bytes_added: 5 * 1024 ** 3,
+        reasons: ["last"],
+        chain: info({ kind: "inc", seq: 3, filename: inc2File, chain: [full, inc1, inc2] }),
+      }),
+      snap({
+        id: INC1_ID,
+        short_id: "11111111",
+        time: NOW - 90000,
+        paths: ["/postgres/physical.tar"],
+        bytes_added: 20 * 1024 ** 3,
+        reasons: ["dependency"],
+        chain: info({ kind: "inc", seq: 2, chain: [full, inc1] }),
+      }),
+      snap({
+        id: FULL_ID,
+        short_id: "ffffffff",
+        time: NOW - 200000,
+        paths: ["/postgres/physical.tar"],
+        bytes_added: 100 * 1024 ** 3,
+        reasons: ["weekly"],
+        chain: info({ kind: "full", seq: 1, chain: [full], restore_command: FULL_RESTORE }),
+      }),
+    ];
+  }
+
+  function pgJob(over: Partial<JobItem> = {}): JobItem {
+    return job({
+      id: PG_JOB_ID,
+      name: "订单库",
+      source_type: "postgres",
+      paths: null,
+      databases: ["order"],
+      backup_mode: "incremental",
+      advanced: { ...job().advanced, full_interval_days: 7 },
+      ...over,
+    });
+  }
+
+  function chainRoutes(
+    snapshots: SnapshotItem[] = chainSnapshots(),
+    fullIntervalDays = 0
+  ): Record<string, ReturnType<typeof ok>> {
+    return {
+      "GET /jobs": ok({ list: [pgJob()] }),
+      [`GET /jobs/${PG_JOB_ID}/snapshots`]: ok({
+        job_name: "订单库",
+        source_type: "postgres",
+        backup_mode: "incremental",
+        full_interval_days: fullIntervalDays,
+        snapshots,
+      }),
+    };
+  }
+
+  it("按单个快照自身的标签显示类型、链位置与依赖原因，右侧给出恢复点、有序链和逐节点下载", async () => {
+    const api = mockApi({
+      ...chainRoutes(),
+      [`GET /jobs/${PG_JOB_ID}/snapshots/${FULL_ID}/download/check`]: ok({}),
+    });
+    const { hrefs } = lastDownloadHref();
+    renderPage(<SnapshotsPage />, { path: "/snapshots", at: `/snapshots?job=${PG_JOB_ID}` });
+
+    const list = await screen.findByRole("listbox", { name: "快照" });
+    const options = within(list).getAllByRole("option");
+    expect(within(options[0]).getByText("增量")).toBeInTheDocument();
+    expect(within(options[0]).getByText("链 chain-a · 第 3 个")).toBeInTheDocument();
+    expect(within(options[1]).getByText("被后续增量依赖")).toBeInTheDocument();
+    expect(within(options[2]).getByText("全量")).toBeInTheDocument();
+
+    expect(await screen.findByText("恢复时间点")).toBeInTheDocument();
+    expect(screen.getByText("今天 14:16")).toBeInTheDocument();
+    expect(screen.getByText("PostgreSQL 18")).toBeInTheDocument();
+    const chain = screen.getByRole("list", { name: "恢复链" });
+    const rows = within(chain).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    expect(within(rows[0]).getByText(fullFile)).toBeInTheDocument();
+    expect(within(rows[0]).getByText("全量")).toBeInTheDocument();
+    expect(within(rows[2]).getByText(inc2File)).toBeInTheDocument();
+    expect(within(rows[2]).getByText("增量")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("100 GB")).toBeInTheDocument();
+
+    expect(screen.getByText(/pg_combinebackup/)).toBeInTheDocument();
+    expect(screen.getByText(/不能恢复到两次备份之间的任意时刻/, { selector: "pre" })).toBeInTheDocument();
+    expect(api.find("GET", `/jobs/${PG_JOB_ID}/snapshots/${INC2_ID}/exports`)).toHaveLength(0);
+
+    // 逐节点下载使用祖先节点自己的快照 ID，而不是当前选中的快照
+    await userEvent.click(screen.getByRole("button", { name: `下载 ${fullFile}` }));
+    await waitFor(() => expect(hrefs).toHaveLength(1));
+    expect(api.find("GET", `/jobs/${PG_JOB_ID}/snapshots/${FULL_ID}/download/check`)).toHaveLength(1);
+    expect(hrefs[0]).toBe(`/api/v1/jobs/${PG_JOB_ID}/snapshots/${FULL_ID}/download?path=%2Fpostgres%2Fphysical.tar`);
+  });
+
+  it("选中全量且没有祖先时不给出 pg_combinebackup 合并步骤", async () => {
+    mockApi(chainRoutes(chainSnapshots().slice(2)));
+    renderPage(<SnapshotsPage />, { path: "/snapshots", at: `/snapshots?job=${PG_JOB_ID}` });
+    expect(await screen.findByText("恢复时间点")).toBeInTheDocument();
+    expect(screen.getByText(/tar -xf '订单库-full-1-ffffffff\.tar' -C \.\/pg-restore\/data/)).toBeInTheDocument();
+    expect(screen.queryByText(/pg_combinebackup/)).not.toBeInTheDocument();
+  });
+
+  it("链不完整时标为不可恢复、列出缺失环节、不给出完整恢复步骤，但保留单节点抢救下载", async () => {
+    const [, inc1] = chainNodes();
+    const broken = snap({
+      id: INC2_ID,
+      short_id: "22222222",
+      time: NOW - 3600,
+      paths: ["/postgres/physical.tar"],
+      bytes_added: 5 * 1024 ** 3,
+      reasons: ["last"],
+      chain: info({
+        kind: "inc",
+        seq: 3,
+        chain: [inc1],
+        recoverable: false,
+        broken_reason: "父快照 11111111 的父快照不存在，无法恢复",
+        restore_command: "",
+      }),
+    });
+    const api = mockApi({
+      ...chainRoutes([broken]),
+      [`GET /jobs/${PG_JOB_ID}/snapshots/${INC1_ID}/download/check`]: ok({}),
+    });
+    const { hrefs } = lastDownloadHref();
+    renderPage(<SnapshotsPage />, { path: "/snapshots", at: `/snapshots?job=${PG_JOB_ID}` });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("不可恢复");
+    expect(alert).toHaveTextContent("父快照 11111111 的父快照不存在");
+    expect(screen.queryByText(/pg_combinebackup/)).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: `下载 ${inc1File}` }));
+    await waitFor(() => expect(hrefs).toHaveLength(1));
+    expect(api.find("GET", `/jobs/${PG_JOB_ID}/snapshots/${INC1_ID}/download/check`)).toHaveLength(1);
+  });
+
+  it("全量间隔为 0 时持续显示不自动做全量的警告", async () => {
+    mockApi(chainRoutes());
+    renderPage(<SnapshotsPage />, { path: "/snapshots", at: `/snapshots?job=${PG_JOB_ID}` });
+    const warning = await screen.findByText(/不自动做全量/);
+    expect(warning).toHaveTextContent("保留规则无法清理");
+    expect(warning).toHaveTextContent("存储占用会持续增长");
+
+    await userEvent.click((await screen.findAllByRole("option"))[1]);
+    expect(screen.getByText(/不自动做全量/)).toBeInTheDocument();
+  });
+
+  it("混合任务里逻辑快照仍按导出文件展示，不请求物理面板的接口", async () => {
+    const logicalId = "9".repeat(64);
+    const logical = snap({ id: logicalId, short_id: "99999999", time: NOW - 1200, paths: ["/pg/order.dump"] });
+    const api = mockApi({
+      ...chainRoutes([...chainSnapshots(), logical]),
+      [`GET /jobs/${PG_JOB_ID}/snapshots/${logicalId}/exports`]: ok({
+        files: [
+          {
+            path: "/pg/order.dump",
+            size: 1024,
+            gzip: false,
+            filename: "order.dump",
+            restore_command: "pg_restore -h 127.0.0.1 -U postgres order.dump",
+          },
+        ],
+      }),
+    });
+    renderPage(<SnapshotsPage />, { path: "/snapshots", at: `/snapshots?job=${PG_JOB_ID}` });
+    await screen.findByText("恢复时间点");
+    await userEvent.click((await screen.findAllByRole("option"))[3]);
+
+    expect(await screen.findByText("order.dump")).toBeInTheDocument();
+    expect(screen.queryByText("恢复所需的快照")).not.toBeInTheDocument();
+    expect(api.find("GET", `/jobs/${PG_JOB_ID}/snapshots/${logicalId}/exports`)).toHaveLength(1);
+    expect(api.find("GET", `/jobs/${PG_JOB_ID}/snapshots/${INC2_ID}/exports`)).toHaveLength(0);
   });
 });
 

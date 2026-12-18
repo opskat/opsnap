@@ -3,6 +3,7 @@ import {
   ApiError,
   ErrorCode,
   SECRET_MASKED,
+  type JobBackupMode,
   type JobCompression,
   type JobInput,
   type JobItem,
@@ -51,9 +52,26 @@ export const SCHEDULE_LABEL: Record<ScheduleKind, string> = {
 export const DEFAULT_TIMEOUT_SEC = 7200;
 export const COMPRESSION_LABEL: Record<JobCompression, string> = { auto: "自动", max: "最大", off: "关闭" };
 
+/** PostgreSQL 的备份方式；其他数据源始终是逻辑导出 */
+export const BACKUP_MODE_LABEL: Record<JobBackupMode, string> = {
+  logical: "逻辑导出",
+  incremental: "物理增量（整集群）",
+};
+/** 全量间隔默认值，与后端 DefaultFullIntervalDays 一致 */
+export const DEFAULT_FULL_INTERVAL_DAYS = 7;
+/** 全量间隔上限，与后端 MaxFullIntervalDays 一致 */
+export const MAX_FULL_INTERVAL_DAYS = 365;
+/** 增量模式代替库列表的说明（当前只有 PostgreSQL 支持增量） */
+export const INCREMENTAL_CLUSTER_HINT = "备份整个 PostgreSQL 集群，不能选择单个数据库。";
+/** 全量间隔为 0 时的完整警告 */
+export const FULL_INTERVAL_ZERO_WARNING =
+  "不自动做全量：增量链会持续变长，恢复需要整条链，且保留规则无法清理该链上的旧快照，存储占用会持续增长";
+
 export interface JobForm {
   name: string;
   source_type: JobSourceType;
+  /** PostgreSQL 备份方式；其他数据源始终是逻辑导出 */
+  backup_mode: JobBackupMode;
   conn_mode: "ssh" | "direct";
   server_id: number;
   /** 数据库地址，host:port */
@@ -74,8 +92,10 @@ export interface JobForm {
   /** 限速，MB/s，空表示不限 */
   bandwidth_mb: string;
   compression: JobCompression;
-  /** 附加参数，空格分隔 */
+  /** 附加参数，空格分隔；物理模式不使用 */
   extra_args: string;
+  /** 全量间隔天数，0–365；0 表示只首次全量，之后一直增量 */
+  full_interval_days: string;
   paused: boolean;
 }
 
@@ -83,6 +103,7 @@ export function emptyJobForm(repoId = 0): JobForm {
   return {
     name: "",
     source_type: "mysql",
+    backup_mode: "logical",
     conn_mode: "ssh",
     server_id: 0,
     db_addr: "",
@@ -101,8 +122,22 @@ export function emptyJobForm(repoId = 0): JobForm {
     bandwidth_mb: "",
     compression: "auto",
     extra_args: "",
+    full_interval_days: String(DEFAULT_FULL_INTERVAL_DAYS),
     paused: false,
   };
+}
+
+/** 增量备份：数据源支持增量引擎且选了增量方式 */
+export function isIncremental(f: Pick<JobForm, "source_type" | "backup_mode">): boolean {
+  return f.source_type === "postgres" && f.backup_mode === "incremental";
+}
+
+/** 全量间隔天数；空、不是整数或超出 0–365 时返回 null */
+export function fullIntervalDaysOf(f: Pick<JobForm, "full_interval_days">): number | null {
+  const raw = f.full_interval_days.trim();
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return n <= MAX_FULL_INTERVAL_DAYS ? n : null;
 }
 
 function hostPort(host: string, port: number) {
@@ -119,6 +154,7 @@ export function formFromItem(j: JobItem): JobForm {
   return {
     name: j.name,
     source_type: j.source_type,
+    backup_mode: j.backup_mode === "incremental" ? "incremental" : "logical",
     conn_mode: j.conn_mode || "ssh",
     server_id: j.server_id,
     db_addr: isDb ? hostPort(j.db_host, j.db_port) : "",
@@ -137,6 +173,7 @@ export function formFromItem(j: JobItem): JobForm {
     bandwidth_mb: mbOf(j.advanced.bandwidth_kbps),
     compression: j.advanced.compression || "auto",
     extra_args: (j.advanced.extra_args ?? []).join(" "),
+    full_interval_days: String(j.advanced.full_interval_days ?? DEFAULT_FULL_INTERVAL_DAYS),
     paused: j.paused,
   };
 }
@@ -183,6 +220,8 @@ export const KNOWN_FIELDS = [
   "advanced.bandwidth_kbps",
   "advanced.compression",
   "advanced.extra_args",
+  "advanced.full_interval_days",
+  "backup_mode",
 ] as const;
 
 /** 改动某个表单字段时，哪些错误字段随之作废 */
@@ -198,6 +237,12 @@ export function errorKeysOf(formKey: keyof JobForm): string[] {
       return ["advanced.compression"];
     case "extra_args":
       return ["advanced.extra_args"];
+    case "full_interval_days":
+      return ["advanced.full_interval_days"];
+    case "backup_mode":
+      return ["backup_mode", "databases", "advanced.extra_args", "advanced.full_interval_days"];
+    case "source_type":
+      return ["source_type", "backup_mode", "databases", "advanced.extra_args", "advanced.full_interval_days"];
     case "conn_mode":
       return ["conn_mode", "server_id", "db_host", "db_port"];
     default:
@@ -215,6 +260,9 @@ export function firstError(errs: FieldErrors, ...keys: string[]): string | null 
 export function buildInput(f: JobForm): { input: JobInput; errors: FieldErrors } {
   const errors: FieldErrors = {};
   const files = isFiles(f.source_type);
+  const incremental = isIncremental(f);
+  // 全量间隔只对物理模式有用；无效时先记下错误，不提交这个字段
+  const interval = incremental ? fullIntervalDaysOf(f) : null;
   let host = "";
   let port = 0;
   if (!files) {
@@ -227,14 +275,15 @@ export function buildInput(f: JobForm): { input: JobInput; errors: FieldErrors }
   const input: JobInput = {
     name: f.name.trim(),
     source_type: f.source_type,
+    backup_mode: incremental ? "incremental" : "logical",
     server_id: files || f.conn_mode === "ssh" ? f.server_id : 0,
     conn_mode: files ? "ssh" : f.conn_mode,
     db_host: host,
     db_port: port,
     db_user: files ? "" : f.db_user.trim(),
     db_password: files ? "" : password,
-    databases: files || f.all_databases || !hasDatabaseList(f.source_type) ? [] : f.databases,
-    all_databases: !files && hasDatabaseList(f.source_type) && f.all_databases,
+    databases: incremental || files || f.all_databases || !hasDatabaseList(f.source_type) ? [] : f.databases,
+    all_databases: !incremental && !files && hasDatabaseList(f.source_type) && f.all_databases,
     auth_db: f.source_type === "mongodb" ? f.auth_db.trim() : "",
     paths: files ? f.paths.map((p) => p.trim()).filter(Boolean) : [],
     excludes: files ? f.excludes : [],
@@ -245,10 +294,15 @@ export function buildInput(f: JobForm): { input: JobInput; errors: FieldErrors }
       timeout_sec: f.timeout_sec,
       bandwidth_kbps: Number.isFinite(bw) && bw > 0 ? Math.round(bw * 1024) : 0,
       compression: f.compression,
-      extra_args: f.extra_args.split(/\s+/).filter(Boolean),
+      extra_args: incremental ? [] : f.extra_args.split(/\s+/).filter(Boolean),
+      // 物理模式总是显式提交（包括 0）；逻辑导出省略，由后端保留原值或按默认 7
+      ...(interval != null ? { full_interval_days: interval } : {}),
     },
     paused: f.paused,
   };
+  if (incremental && interval == null) {
+    errors["advanced.full_interval_days"] = ["全量间隔写成 0 到 365 的整数，0 表示只首次全量，之后一直增量"];
+  }
   if (f.bandwidth_mb.trim() !== "" && !(Number.isFinite(bw) && bw >= 0)) {
     errors["advanced.bandwidth_kbps"] = ["限速写成数字，单位 MB/s，留空表示不限"];
   }
@@ -259,6 +313,7 @@ export function buildInput(f: JobForm): { input: JobInput; errors: FieldErrors }
 export function connSignature(f: JobForm): string {
   return JSON.stringify([
     f.source_type,
+    f.backup_mode,
     f.conn_mode,
     f.conn_mode === "ssh" ? f.server_id : 0,
     f.db_addr.trim(),
@@ -272,6 +327,7 @@ export function connSignature(f: JobForm): string {
 /** 连接信息已经填全，可以读库列表 */
 export function connReady(f: JobForm): boolean {
   if (!hasDatabaseList(f.source_type)) return false;
+  if (isIncremental(f)) return false;
   if (f.conn_mode === "ssh" && f.server_id <= 0) return false;
   if (!parseAddr(f.db_addr)) return false;
   return f.db_user.trim() !== "";
@@ -333,8 +389,13 @@ export function advancedSummary(f: JobForm): string {
     f.bandwidth_mb.trim() && Number(f.bandwidth_mb) > 0 ? `限速 ${f.bandwidth_mb} MB/s` : "不限速",
     `${COMPRESSION_LABEL[f.compression]}压缩`,
   ];
-  const extra = f.extra_args.split(/\s+/).filter(Boolean);
-  if (extra.length > 0) parts.push(`${extra.length} 个附加参数`);
+  if (isIncremental(f)) {
+    const n = fullIntervalDaysOf(f);
+    parts.push(n === 0 ? "不自动全量" : n != null ? `每 ${n} 天全量` : "全量间隔待填");
+  } else {
+    const extra = f.extra_args.split(/\s+/).filter(Boolean);
+    if (extra.length > 0) parts.push(`${extra.length} 个附加参数`);
+  }
   return parts.join("，");
 }
 
@@ -354,15 +415,19 @@ export function sourceSummary(f: JobForm, serverName: string): { main: string; d
   }
   const main = f.conn_mode === "ssh" ? `${server} 隧道 → ${addr}` : `直连 ${addr}`;
   let detail: string;
-  if (!hasDatabaseList(f.source_type)) detail = "整个实例";
+  if (isIncremental(f)) detail = "整个集群";
+  else if (!hasDatabaseList(f.source_type)) detail = "整个实例";
   else if (f.all_databases) detail = "全部库";
   else detail = f.databases.join("、") || "未选库";
   return { main, detail };
 }
 
-/** 列表副标题里的「备份什么」：文件写路径，数据库写库名 */
-export function jobTarget(j: Pick<JobItem, "source_type" | "paths" | "databases" | "all_databases">): string {
+/** 列表副标题里的「备份什么」：文件写路径，物理增量写整个集群，数据库写库名 */
+export function jobTarget(
+  j: Pick<JobItem, "source_type" | "backup_mode" | "paths" | "databases" | "all_databases">
+): string {
   if (j.source_type === "files") return (j.paths ?? []).join("、");
+  if (j.source_type === "postgres" && j.backup_mode === "incremental") return "整个集群";
   if (j.source_type === "redis") return "整个实例";
   if (j.all_databases) return "全部库";
   return (j.databases ?? []).join("、");

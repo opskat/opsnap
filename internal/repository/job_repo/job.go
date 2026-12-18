@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"github.com/cago-frame/cago/database/db"
+	"gorm.io/gorm"
 
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 )
@@ -29,7 +30,7 @@ type JobRepo interface {
 	// MarkForgetPending 延后清理时打锚点：已经有锚点就不动（保留首次延后的时间），没有才写入 at。
 	// 「有没有锚点」由数据库判断，不用调用方内存里的值——补做可能刚把标记清掉。
 	MarkForgetPending(ctx context.Context, id int64, at int64) error
-	// Delete 只删除任务这一行，不触及存储位置里的快照
+	// Delete 删除任务及其本地增量引擎状态，不触及存储位置里的快照
 	Delete(ctx context.Context, id int64) error
 	// CountByServer 每台服务器被多少个任务使用；经 SSH 的数据库和文件任务才计入
 	CountByServer(ctx context.Context) (map[int64]int, error)
@@ -106,7 +107,12 @@ func (r *jobRepo) MarkForgetPending(ctx context.Context, id int64, at int64) err
 }
 
 func (r *jobRepo) Delete(ctx context.Context, id int64) error {
-	return db.Ctx(ctx).Where("id = ?", id).Delete(&job_entity.Job{}).Error
+	return db.Ctx(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("job_id = ?", id).Delete(&job_entity.JobBackupState{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ?", id).Delete(&job_entity.Job{}).Error
+	})
 }
 
 func (r *jobRepo) CountByServer(ctx context.Context) (map[int64]int, error) {

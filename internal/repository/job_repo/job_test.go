@@ -11,6 +11,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
+	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 	"github.com/opskat/opsnap/migrations"
 )
 
@@ -129,4 +130,25 @@ func TestMarkForgetPendingOnlySetsAnchorOnce(t *testing.T) {
 	got, err = repo.Find(ctx, j.ID)
 	require.NoError(t, err)
 	assert.Equal(t, int64(3000), got.ForgetPendingAt)
+}
+
+func TestDeleteJobCleansBackupState(t *testing.T) {
+	ctx := setupDB(t)
+	repo := NewJob()
+	states := backupstate_repo.NewBackupState()
+	j1 := newJob(t, ctx, "inc-1")
+	j2 := newJob(t, ctx, "inc-2")
+
+	require.NoError(t, states.Save(ctx, &job_entity.JobBackupState{JobID: j1.ID, Engine: "pg-physical", RunID: 1, StateEnc: "enc-1"}))
+	require.NoError(t, states.Save(ctx, &job_entity.JobBackupState{JobID: j2.ID, Engine: "pg-physical", RunID: 2, StateEnc: "enc-2"}))
+
+	// 删除任务 j1 一并清理其引擎状态，j2 不受影响
+	require.NoError(t, repo.Delete(ctx, j1.ID))
+	got, err := states.Latest(ctx, j1.ID)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+	got, err = states.Latest(ctx, j2.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "enc-2", got.StateEnc)
 }

@@ -3,6 +3,7 @@ package snapshot_svc
 import (
 	"strings"
 
+	"github.com/opskat/opsnap/internal/api/snapshot"
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 )
 
@@ -50,4 +51,32 @@ func restoreCommand(source, file string, gz bool) string {
 		}, "\n")
 	}
 	return ""
+}
+
+// shQuote 单引号引用文件名，避免空格或特殊字符破坏可复制命令
+func shQuote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
+}
+
+// archivePaths 各增量引擎的归档在快照内的路径；快照标签没带路径时用它兜底
+var archivePaths = map[string]string{}
+
+// chainRestores 各增量引擎生成恢复链可复制恢复步骤的函数；identity 是链的集群身份（格式由引擎定义）
+var chainRestores = map[string]func(identity string, nodes []*snapshot.ChainNode) string{}
+
+func registerArchivePath(engine, path string) { archivePaths[engine] = path }
+func registerChainRestore(engine string, fn func(identity string, nodes []*snapshot.ChainNode) string) {
+	chainRestores[engine] = fn
+}
+
+// engineArchivePath 增量引擎登记的默认归档路径；未登记的引擎返回空
+func engineArchivePath(engine string) string { return archivePaths[engine] }
+
+// restoreCommandForChain 按引擎生成增量链的可复制恢复步骤；未登记的引擎返回空
+func restoreCommandForChain(engine, identity string, nodes []*snapshot.ChainNode) string {
+	fn := chainRestores[engine]
+	if fn == nil {
+		return ""
+	}
+	return fn(identity, nodes)
 }

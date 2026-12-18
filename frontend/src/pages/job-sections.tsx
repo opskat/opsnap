@@ -7,24 +7,36 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Choice, Field, Segmented, Sheet, TypeTile } from "@/components/bits";
 import { RetentionField } from "@/components/retention-field";
 import { PathPicker } from "./job-paths";
-import { SECRET_MASKED, type JobCompression, type RepoItem, type ScheduleKind, type ServerItem } from "@/lib/api";
+import {
+  SECRET_MASKED,
+  type JobBackupMode,
+  type JobCompression,
+  type RepoItem,
+  type ScheduleKind,
+  type ServerItem,
+} from "@/lib/api";
 import { fmtBytes, fmtNext } from "@/lib/format";
 import {
+  BACKUP_MODE_LABEL,
   COMPRESSION_LABEL,
+  FULL_INTERVAL_ZERO_WARNING,
+  INCREMENTAL_CLUSTER_HINT,
   SCHEDULE_LABEL,
   SOURCES,
   WEEKDAYS,
   advancedSummary,
   fmtDuration,
   firstError,
+  fullIntervalDaysOf,
   hasDatabaseList,
   isFiles,
+  isIncremental,
   sourceOf,
   type FieldErrors,
   type JobForm,
 } from "@/lib/jobs";
 import { REPO_TYPE_LABEL } from "@/lib/repos";
-import { RETENTION_LABEL, type RetentionPreset } from "@/lib/retention";
+import { CHAIN_RETENTION_NOTE, RETENTION_LABEL, type RetentionPreset } from "@/lib/retention";
 import type { NextRuns } from "@/lib/use-next-runs";
 import { cn } from "@/lib/utils";
 import { DatabasePicker } from "./job-databases";
@@ -70,6 +82,7 @@ function ErrText({ id, children }: { id: string; children: string | null }) {
 }
 
 export function SourceCard({ form, set, errs }: SectionProps) {
+  const backupModeErr = firstError(errs, "backup_mode");
   return (
     <Card title="数据源">
       <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="数据类型">
@@ -83,7 +96,14 @@ export function SourceCard({ form, set, errs }: SectionProps) {
               aria-checked={on}
               onClick={() => {
                 if (on) return;
-                set({ source_type: s.value, conn_mode: "ssh", databases: [], all_databases: false });
+                // 换数据源时回到默认的逻辑导出；物理增量只对 PostgreSQL 有效
+                set({
+                  source_type: s.value,
+                  backup_mode: "logical",
+                  conn_mode: "ssh",
+                  databases: [],
+                  all_databases: false,
+                });
               }}
               className={cn(
                 "flex items-center gap-2 rounded-lg border border-line-strong bg-surface py-1.5 pr-3.5 pl-1.5 text-[13.5px] hover:border-ink-3",
@@ -104,6 +124,27 @@ export function SourceCard({ form, set, errs }: SectionProps) {
           className="bg-surface"
         />
       </Field>
+      {form.source_type === "postgres" && (
+        <Field
+          label="备份方式"
+          htmlFor="job-backup-mode"
+          error={backupModeErr}
+          hint="物理增量需要 PostgreSQL 17 或更新版本，按整个集群备份。"
+          className="mt-5"
+        >
+          <div {...errAria("job-backup-mode", backupModeErr)}>
+            <Segmented<JobBackupMode>
+              label="备份方式"
+              value={form.backup_mode}
+              onChange={(backup_mode) => set({ backup_mode })}
+              options={(Object.keys(BACKUP_MODE_LABEL) as JobBackupMode[]).map((k) => ({
+                value: k,
+                label: BACKUP_MODE_LABEL[k],
+              }))}
+            />
+          </div>
+        </Field>
+      )}
     </Card>
   );
 }
@@ -121,6 +162,7 @@ export function ConnectionCard({
   jobId,
 }: SectionProps & { servers: ServerItem[]; jobId: number }) {
   const files = isFiles(form.source_type);
+  const incremental = isIncremental(form);
   const ssh = files || form.conn_mode === "ssh";
   const server = servers.find((s) => s.id === form.server_id);
   const serverErr = firstError(errs, "server_id");
@@ -218,7 +260,7 @@ export function ConnectionCard({
         )}
       </div>
 
-      {!files && hasDatabaseList(form.source_type) && (
+      {!files && hasDatabaseList(form.source_type) && !incremental && (
         <DatabasePicker
           form={form}
           jobId={jobId}
@@ -226,6 +268,7 @@ export function ConnectionCard({
           onChange={(patch) => set(patch)}
         />
       )}
+      {incremental && <p className="mt-5 text-[13px] text-ink-3">{INCREMENTAL_CLUSTER_HINT}</p>}
       {!files && !hasDatabaseList(form.source_type) && (
         <p className="mt-5 text-[13px] text-ink-3">Redis 整个实例一起导出，不需要选库。</p>
       )}
@@ -430,6 +473,10 @@ export function ScheduleCard({
   const cronErr = firstError(errs, "schedule.cron") ?? (s.kind === "cron" ? next.error : null);
   const retErr = firstError(errs, "retention");
   const firstNext = next.times && next.times.length > 0 ? next.times[0] : null;
+  // 物理增量：保留的祖先快照也占空间，全量间隔非 0 时补充说明
+  const incremental = isIncremental(form);
+  const fullInterval = fullIntervalDaysOf(form);
+  const retentionNote = incremental && fullInterval != null && fullInterval > 0 ? CHAIN_RETENTION_NOTE : undefined;
   return (
     <Card title="计划">
       <div className="grid grid-cols-[48px_1fr] items-start gap-x-3 gap-y-5">
@@ -504,6 +551,7 @@ export function ScheduleCard({
           <RetentionField
             rule={form.retention}
             estimate={estimate}
+            note={retentionNote}
             onChange={(retention) => set({ retention })}
             describedBy={retErr ? "job-retention-msg" : undefined}
           />
@@ -519,15 +567,19 @@ const TIMEOUTS = [1800, 3600, 7200, 21600, 43200, 86400];
 export function AdvancedCard({ form, set, errs }: SectionProps) {
   const [open, setOpen] = React.useState(false);
   const files = isFiles(form.source_type);
+  // 物理增量才有的字段：全量间隔；附加参数只给逻辑导出用
+  const incremental = isIncremental(form);
+  const intervalErr = firstError(errs, "advanced.full_interval_days");
   const timeoutErr = firstError(errs, "advanced.timeout_sec");
   const bwErr = firstError(errs, "advanced.bandwidth_kbps");
   const compErr = firstError(errs, "advanced.compression");
   const argsErr = firstError(errs, "advanced.extra_args");
   // 有字段错误时展开，错误才能显示在对应字段下方
-  const expanded = open || !!(timeoutErr || bwErr || compErr || argsErr);
+  const expanded = open || !!(intervalErr || timeoutErr || bwErr || compErr || argsErr);
   const timeouts = TIMEOUTS.includes(form.timeout_sec)
     ? TIMEOUTS
     : [...TIMEOUTS, form.timeout_sec].sort((a, b) => a - b);
+  const intervalIsZero = incremental && fullIntervalDaysOf(form) === 0;
   return (
     <Sheet>
       <button
@@ -544,6 +596,28 @@ export function AdvancedCard({ form, set, errs }: SectionProps) {
       </button>
       {expanded && (
         <div className="grid gap-4 border-t border-line px-5 py-5 sm:grid-cols-3">
+          {incremental && (
+            <Field
+              label="全量间隔（天）"
+              htmlFor="job-full-interval"
+              error={intervalErr}
+              hint="0 表示只首次全量，之后一直增量；最大 365 天"
+            >
+              <Input
+                value={form.full_interval_days}
+                onChange={(e) => set({ full_interval_days: e.target.value.replace(/\D/g, "") })}
+                placeholder="7"
+                inputMode="numeric"
+                {...errAria("job-full-interval", intervalErr)}
+                className="w-24 bg-surface text-center num"
+              />
+            </Field>
+          )}
+          {intervalIsZero && (
+            <p className="text-[13px] text-warn sm:col-span-3" role="status">
+              {FULL_INTERVAL_ZERO_WARNING}
+            </p>
+          )}
           <Field label="超时" htmlFor="job-timeout" error={timeoutErr}>
             <Select value={String(form.timeout_sec)} onValueChange={(v) => set({ timeout_sec: Number(v) })}>
               <SelectTrigger className="w-full bg-surface" {...errAria("job-timeout", timeoutErr)}>
@@ -585,15 +659,17 @@ export function AdvancedCard({ form, set, errs }: SectionProps) {
               </SelectContent>
             </Select>
           </Field>
-          <Field label={files ? "rsync 附加参数" : "导出附加参数"} error={argsErr} className="sm:col-span-3">
-            <Input
-              value={form.extra_args}
-              onChange={(e) => set({ extra_args: e.target.value })}
-              placeholder={files ? "--checksum" : "--routines --triggers"}
-              spellCheck={false}
-              className="bg-surface font-mono"
-            />
-          </Field>
+          {!incremental && (
+            <Field label={files ? "rsync 附加参数" : "导出附加参数"} error={argsErr} className="sm:col-span-3">
+              <Input
+                value={form.extra_args}
+                onChange={(e) => set({ extra_args: e.target.value })}
+                placeholder={files ? "--checksum" : "--routines --triggers"}
+                spellCheck={false}
+                className="bg-surface font-mono"
+              />
+            </Field>
+          )}
         </div>
       )}
     </Sheet>

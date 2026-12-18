@@ -17,6 +17,7 @@ function job(over: Partial<JobItem> = {}): JobItem {
     id: 1,
     name: "商城数据库",
     source_type: "mysql",
+    backup_mode: "logical",
     server_id: 1,
     server_name: "web-01",
     conn_mode: "ssh",
@@ -82,6 +83,23 @@ describe("任务列表", () => {
     expect(await screen.findByText("成功")).toBeInTheDocument();
     expect(screen.getByText(/新增 175 MB/)).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "最近 14 天运行结果" })).toBeInTheDocument();
+  });
+
+  it("物理增量任务的副标题写整个集群，不列库名", async () => {
+    routes({}, [
+      job({
+        id: 3,
+        name: "superdog 集群",
+        source_type: "postgres",
+        backup_mode: "incremental",
+        db_port: 5432,
+        databases: ["superdog"],
+        all_databases: false,
+      }),
+    ]);
+    renderPage(<JobsPage />, PATH);
+    expect(await screen.findByText(/整个集群/)).toBeInTheDocument();
+    expect(screen.queryByText(/superdog$/)).not.toBeInTheDocument();
   });
 
   it("文件任务的副标题显示路径", async () => {

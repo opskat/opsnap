@@ -1,12 +1,49 @@
 // 快照页的辅助函数。纯函数，不依赖界面。
-import type { SnapshotEntry, SnapshotItem, SnapshotReason } from "./api";
+import type { SnapshotEntry, SnapshotItem, SnapshotList, SnapshotChain, SnapshotReason } from "./api";
 
 export const REASON_LABEL: Record<SnapshotReason, string> = {
   last: "最近",
   daily: "每天",
   weekly: "每周",
   monthly: "每月",
+  dependency: "被后续增量依赖",
 };
+
+const CHAIN_KIND_LABEL: Record<string, string> = { full: "全量", inc: "增量" };
+
+/** 各增量引擎按链的集群身份生成展示名；PostgreSQL 的身份是「system_identifier/主版本」 */
+const CHAIN_ENGINE_LABEL: Record<string, (identity: string) => string> = {
+  "pg-physical": (identity) => {
+    const major = identity.split("/")[1] ?? "";
+    return /^\d+$/.test(major) ? `PostgreSQL ${major}` : "PostgreSQL";
+  },
+};
+
+/** 增量引擎的展示名；未登记的引擎（例如升级后端后新接入的引擎）直接显示引擎名 */
+export function engineLabel(engine: string, identity = ""): string {
+  return CHAIN_ENGINE_LABEL[engine]?.(identity) ?? engine;
+}
+
+/** 增量快照按单个快照自身的标签判定，不能按任务当前的备份方式一刀切 */
+export function isChainSnapshot(snap: Pick<SnapshotItem, "chain">): snap is { chain: SnapshotChain } {
+  return !!snap.chain;
+}
+
+/** 增量快照的备份类型文字；元数据损坏无法判定时为「类型未知」 */
+export function chainKindLabel(p: Pick<SnapshotChain, "kind">): string {
+  return CHAIN_KIND_LABEL[p.kind] ?? "类型未知";
+}
+
+/** 增量快照的所属链与链内位置，例如「链 ch-… · 第 2 个」 */
+export function chainLabel(p: Pick<SnapshotChain, "chain_id" | "seq">): string {
+  const chain = p.chain_id ? `链 ${p.chain_id}` : "链未知";
+  return p.seq > 0 ? `${chain} · 第 ${p.seq} 个` : chain;
+}
+
+/** 增量模式且全量间隔为 0 的任务要持续提醒不会自动做全量 */
+export function noFullIntervalWarning(list: Pick<SnapshotList, "backup_mode" | "full_interval_days">): boolean {
+  return list.backup_mode === "incremental" && list.full_interval_days === 0;
+}
 
 /** 新增量相对最大值的百分比（0-100）。未知（负数）和 0 不画条；有数据时至少露出 2% */
 export function addedPercent(added: number, max: number): number {

@@ -29,6 +29,7 @@ type suite struct {
 	local    *repoItem
 	localDir string
 	localKey string // 本地仓库的恢复密钥：测试用它独立打开仓库，核对 opsnap 之外看到的快照
+	pgMajor  int    // 源库 PostgreSQL 主版本，物理增量测试用它核对链身份
 }
 
 // login 首次运行时创建管理员，然后登录
@@ -73,6 +74,7 @@ func TestIntegration(t *testing.T) {
 	t.Run("midway_failure", s.testMidwayFailure)
 	t.Run("missing_marker", s.testMissingMarker)
 	t.Run("sftp", s.testSFTP)
+	t.Run("postgres_physical", s.testPostgresPhysical)
 }
 
 func socksHop(t testing.TB) hopInput {

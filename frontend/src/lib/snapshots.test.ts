@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   REASON_LABEL,
   addedPercent,
+  chainLabel,
   fileSuffix,
   fmtSnapshotTime,
+  noFullIntervalWarning,
+  chainKindLabel,
+  engineLabel,
   pickedSummary,
   rootPath,
   withoutDescendants,
@@ -20,8 +24,42 @@ const entry = (over: Partial<SnapshotEntry>): SnapshotEntry => ({
 });
 
 describe("快照辅助函数", () => {
-  it("保留原因的文字", () => {
-    expect(REASON_LABEL).toEqual({ last: "最近", daily: "每天", weekly: "每周", monthly: "每月" });
+  it("保留原因的文字，物理快照包含被后续增量依赖", () => {
+    expect(REASON_LABEL).toEqual({
+      last: "最近",
+      daily: "每天",
+      weekly: "每周",
+      monthly: "每月",
+      dependency: "被后续增量依赖",
+    });
+  });
+
+  it("物理快照的类型文字，元数据损坏时给出未知", () => {
+    expect(chainKindLabel({ kind: "full" })).toBe("全量");
+    expect(chainKindLabel({ kind: "inc" })).toBe("增量");
+    expect(chainKindLabel({ kind: "" })).toBe("类型未知");
+  });
+
+  it("物理快照的所属链与链内位置", () => {
+    expect(chainLabel({ chain_id: "chain-a", seq: 2 })).toBe("链 chain-a · 第 2 个");
+    expect(chainLabel({ chain_id: "chain-a", seq: 1 })).toBe("链 chain-a · 第 1 个");
+    expect(chainLabel({ chain_id: "chain-a", seq: 0 })).toBe("链 chain-a");
+    expect(chainLabel({ chain_id: "", seq: 0 })).toBe("链未知");
+  });
+
+  it("增量引擎的展示名：PostgreSQL 带上身份里的主版本，未登记引擎显示原名", () => {
+    expect(engineLabel("pg-physical", "7000000000000000000/18")).toBe("PostgreSQL 18");
+    expect(engineLabel("pg-physical", "")).toBe("PostgreSQL");
+    expect(engineLabel("pg-physical", "7000000000000000000/x")).toBe("PostgreSQL");
+    expect(engineLabel("mysql-binlog", "abc")).toBe("mysql-binlog");
+  });
+
+  it("只有物理模式且全量间隔为 0 时才持续显示不自动全量的警告", () => {
+    expect(noFullIntervalWarning({ backup_mode: "incremental", full_interval_days: 0 })).toBe(true);
+    expect(noFullIntervalWarning({ backup_mode: "incremental", full_interval_days: 7 })).toBe(false);
+    expect(noFullIntervalWarning({ backup_mode: "logical", full_interval_days: 0 })).toBe(false);
+    expect(noFullIntervalWarning({ backup_mode: undefined, full_interval_days: 0 })).toBe(false);
+    expect(noFullIntervalWarning({ backup_mode: "incremental" })).toBe(false);
   });
 
   it("新增量的相对条：最大的占满，未知为 0，有数据至少露出一点", () => {

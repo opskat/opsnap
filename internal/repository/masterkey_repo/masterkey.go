@@ -137,6 +137,20 @@ func (r *masterKeyRepo) Rekey(ctx context.Context, fn func(string) (string, erro
 			}
 		}
 
+		// 增量引擎状态（如 PostgreSQL 的 backup_manifest）也使用主密钥加密，轮换时一并重加密
+		var states []*job_entity.JobBackupState
+		if err := tx.Find(&states).Error; err != nil {
+			return err
+		}
+		for _, st := range states {
+			if err := conv(&st.StateEnc); err != nil {
+				return err
+			}
+			if err := tx.Model(st).Select("state_enc").Updates(st).Error; err != nil {
+				return err
+			}
+		}
+
 		var notifies []*notify_entity.Notify
 		if err := tx.Find(&notifies).Error; err != nil {
 			return err

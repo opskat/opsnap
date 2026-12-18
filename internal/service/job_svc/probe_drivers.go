@@ -234,6 +234,101 @@ func (p postgresProbe) Diagnose(ctx context.Context, t Target) Diagnosis {
 	return Diagnosis{Missing: []string{"pg_read_all_data"}}
 }
 
+// DiagnosePGPhysical 检查 PostgreSQL 物理增量备份的全部前置条件，含实际建立 replication=true 物理复制连接。
+func (p postgresProbe) DiagnosePGPhysical(ctx context.Context, t Target) PGPhysicalDiagnosis {
+	db, err := p.open(t, "postgres")
+	if err != nil {
+		return PGPhysicalDiagnosis{Reach: &ProbeError{Reason: ReasonFailed, Message: err.Error()}}
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.PingContext(ctx); err != nil {
+		pe := pgError(ctx, err)
+		if pe.Reason == ReasonAuthFailed {
+			return PGPhysicalDiagnosis{Auth: pe}
+		}
+		return PGPhysicalDiagnosis{Reach: pe}
+	}
+
+	var diag PGPhysicalDiagnosis
+	var versionNum int
+	var walKeepRaw string
+	err = db.QueryRowContext(ctx, `SELECT
+		current_setting('server_version_num')::int,
+		current_setting('server_version'),
+		current_setting('wal_level'),
+		(SELECT r.rolsuper OR r.rolreplication FROM pg_roles r WHERE r.rolname = current_user),
+		COALESCE(current_setting('summarize_wal', true), ''),
+		COALESCE((SELECT setting FROM pg_settings WHERE name = 'wal_keep_size'), ''),
+		COALESCE(current_setting('wal_keep_size', true), '')`).
+		Scan(&versionNum, &diag.ServerVersion, &diag.WALLevel, &diag.HasReplicationRole, &diag.SummarizeWAL, &walKeepRaw, &diag.WALKeepSizeDisplay)
+	if err != nil {
+		diag.QueryErr = pgError(ctx, err).Message
+		return diag
+	}
+	diag.ServerMajor = versionNum / 10000
+	if walKeepRaw == "" {
+		diag.WALKeepSizeMB = -1
+	} else if mb, err := strconv.Atoi(walKeepRaw); err == nil {
+		diag.WALKeepSizeMB = mb
+	} else {
+		diag.WALKeepSizeMB = -1
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT spcname FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global') ORDER BY spcname`)
+	if err != nil {
+		diag.QueryErr = pgError(ctx, err).Message
+		return diag
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			diag.QueryErr = pgError(ctx, err).Message
+			return diag
+		}
+		diag.CustomTablespaces = append(diag.CustomTablespaces, name)
+	}
+	if err := rows.Err(); err != nil {
+		diag.QueryErr = pgError(ctx, err).Message
+		return diag
+	}
+
+	// 实际建立物理复制连接（replication=true），覆盖 pg_hba.conf 的 replication 规则
+	if err := p.checkReplicationConn(ctx, t); err != nil {
+		diag.ReplicationConnErr = pgError(ctx, err).Message
+	}
+	return diag
+}
+
+func (postgresProbe) checkReplicationConn(ctx context.Context, t Target) error {
+	host, port, err := net.SplitHostPort(t.Addr)
+	if err != nil {
+		return err
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return err
+	}
+	cfg, err := pgconn.ParseConfig("sslmode=prefer connect_timeout=10")
+	if err != nil {
+		return err
+	}
+	cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database = host, uint16(p), t.User, t.Password, "postgres"
+	if cfg.RuntimeParams == nil {
+		cfg.RuntimeParams = map[string]string{}
+	}
+	cfg.RuntimeParams["replication"] = "true"
+	conn, err := pgconn.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	if _, err := conn.Exec(ctx, "IDENTIFY_SYSTEM").ReadAll(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ---- MongoDB ----
 
 type mongoProbe struct{}

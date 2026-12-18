@@ -3,6 +3,7 @@ package job_svc
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	jobapi "github.com/opskat/opsnap/internal/api/job"
@@ -15,11 +16,23 @@ import (
 
 // assemble 把提交的配置整理成实体：去掉空白项、按数据源清掉无关字段、补默认值，
 // 加密新填的数据库密码（占位保留 old 已保存的密文）。old 为 nil 表示新建。
+// PostgreSQL 物理模式保存时保留 old 已有的数据库列表、全部库开关与附加参数。
 // 返回的 FieldErrors 只包含整理过程中发现的问题（密码）；其余校验由调用方继续做。
 func (s *jobSvc) assemble(_ context.Context, old *job_entity.Job, in *jobapi.JobInput) (*job_entity.Job, job_entity.FieldErrors, error) {
+	backupMode := strings.TrimSpace(in.BackupMode)
+	if backupMode == "" {
+		backupMode = job_entity.BackupModeLogical
+	}
+	fullIntervalDays := job_entity.DefaultFullIntervalDays
+	if in.Advanced.FullIntervalDays != nil {
+		fullIntervalDays = *in.Advanced.FullIntervalDays
+	} else if old != nil {
+		fullIntervalDays = old.FullIntervalDays
+	}
 	j := &job_entity.Job{
 		Name:       strings.TrimSpace(in.Name),
 		SourceType: strings.TrimSpace(in.SourceType),
+		BackupMode: backupMode,
 		RepoID:     in.RepoID,
 
 		RetentionPreset: in.Retention.Preset,
@@ -27,11 +40,12 @@ func (s *jobSvc) assemble(_ context.Context, old *job_entity.Job, in *jobapi.Job
 		RetentionWeeks:  in.Retention.Weeks,
 		RetentionMonths: in.Retention.Months,
 
-		TimeoutSec:    in.Advanced.TimeoutSec,
-		BandwidthKbps: in.Advanced.BandwidthKbps,
-		Compression:   in.Advanced.Compression,
-		ExtraArgs:     cleanList(in.Advanced.ExtraArgs),
-		Databases:     []string{}, Paths: []string{}, Excludes: []string{},
+		TimeoutSec:       in.Advanced.TimeoutSec,
+		BandwidthKbps:    in.Advanced.BandwidthKbps,
+		Compression:      in.Advanced.Compression,
+		ExtraArgs:        cleanList(in.Advanced.ExtraArgs),
+		FullIntervalDays: fullIntervalDays,
+		Databases:        []string{}, Paths: []string{}, Excludes: []string{},
 	}
 	applySchedule(j, in.Schedule)
 	if j.TimeoutSec == 0 {
@@ -57,7 +71,18 @@ func (s *jobSvc) assemble(_ context.Context, old *job_entity.Job, in *jobapi.Job
 			j.DBPort = job_entity.DefaultPort(j.SourceType)
 		}
 		j.DBUser = strings.TrimSpace(in.DBUser)
-		if job_entity.HasDatabaseList(j.SourceType) {
+		if j.IsIncremental() {
+			// 物理模式备份整集群、不使用库列表和逻辑导出附加参数；保存时保留原有配置，切回逻辑模式时可继续沿用
+			if old != nil && old.SourceType == job_entity.SourcePostgres {
+				j.AllDatabases = old.AllDatabases
+				j.Databases = nonNil(slices.Clone(old.Databases))
+				j.ExtraArgs = nonNil(slices.Clone(old.ExtraArgs))
+			} else {
+				j.AllDatabases = false
+				j.Databases = []string{}
+				j.ExtraArgs = []string{}
+			}
+		} else if job_entity.HasDatabaseList(j.SourceType) {
 			j.AllDatabases = in.AllDatabases
 			if !j.AllDatabases {
 				j.Databases = cleanList(in.Databases)

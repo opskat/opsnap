@@ -72,6 +72,11 @@ type execution struct {
 	mirror   string
 	warnings []string
 
+	// stagedState StepExport 已暂存、待所有可回滚步骤（含 StepForget）通过后保存的增量引擎状态
+	stagedState *SavedState
+	// skipRollback 导出阶段（如增量降级核验）已执行过回滚且失败，避免 steps() 重复回滚
+	skipRollback bool
+
 	// committed 已完成的 restic backup 的处理总量（summary），实时进度在它之上累加。
 	// 只在 backup 的命令结束后由引擎主流程修改；执行器返回前输出已全部写完，与进度回调不会同时访问
 	committed int64
@@ -180,7 +185,9 @@ func (e *execution) steps(ctx context.Context) (string, string) {
 	e.step(run_entity.StepExport, run_entity.StepRunning, "")
 	warn, err := e.export(ctx)
 	if err != nil {
-		e.rollback()
+		if !e.skipRollback {
+			e.rollback()
+		}
 		return e.failed(ctx, run_entity.StepExport, err)
 	}
 	if warn != "" {
@@ -191,7 +198,8 @@ func (e *execution) steps(ctx context.Context) (string, string) {
 	}
 
 	e.step(run_entity.StepForget, run_entity.StepRunning, "")
-	if err := e.forget(ctx); err != nil {
+	forgetWarn, err := e.forget(ctx)
+	if err != nil {
 		switch {
 		case ctx.Err() != nil:
 			// 超时或停止：本次运行失败，不留下快照
@@ -201,14 +209,38 @@ func (e *execution) steps(ctx context.Context) (string, string) {
 			// 同一存储位置上还有别的备份在写：这次没做成的是删除过期快照，
 			// 快照本身已经完整生成，所以运行照样成功，改由调度器在空闲时补做
 			e.deferForget(ctx)
+			if forgetWarn != "" {
+				e.warnings = append(e.warnings, forgetWarn)
+				e.step(run_entity.StepForget, run_entity.StepWarning, forgetWarn)
+			}
 		default:
 			msg := "清理旧快照失败：" + err.Error()
 			e.log.warnf("%s", msg)
 			e.warnings = append(e.warnings, msg)
 			e.step(run_entity.StepForget, run_entity.StepWarning, msg)
 		}
+	} else if forgetWarn != "" {
+		e.warnings = append(e.warnings, forgetWarn)
+		e.step(run_entity.StepForget, run_entity.StepWarning, forgetWarn)
 	} else {
 		e.step(run_entity.StepForget, run_entity.StepSuccess, "")
+	}
+
+	// 已通过所有可回滚步骤（含 StepForget），保存本次暂存的增量引擎状态
+	if e.stagedState != nil {
+		eng, gerr := engineFor(e.job)
+		commitCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		var cerr error
+		if gerr != nil {
+			cerr = gerr
+		} else {
+			cerr = e.commitStagedState(commitCtx, eng)
+		}
+		cancel()
+		if cerr != nil {
+			e.rollback()
+			return e.failed(ctx, run_entity.StepExport, fmt.Errorf("保存增量备份状态失败：%w", cerr))
+		}
 	}
 
 	// 存储位置列表的占用、快照数和剩余空间随备份更新；仍持有共享锁。刷新失败不影响本次结果
@@ -323,6 +355,11 @@ func (e *execution) serverSecrets(ctx context.Context) error {
 func (e *execution) export(ctx context.Context) (string, error) {
 	if e.job.SourceType == job_entity.SourceFiles {
 		return e.exportFiles(ctx)
+	}
+	if eng, err := engineFor(e.job); err != nil {
+		return "", err
+	} else if eng != nil {
+		return e.exportIncremental(ctx, eng)
 	}
 	return "", e.exportDatabases(ctx)
 }
@@ -502,55 +539,87 @@ func (e *execution) prepareMirror(mirror string) error {
 // backup 执行一次 restic backup。任何非零退出都算失败：restic ≥0.17 在导出命令非零退出时不会生成快照，
 // 这里再做一层防御——即使报告了快照 ID 也记下来，回滚时删除。
 func (e *execution) backup(ctx context.Context, cmd cmdbuild.Cmd, label string) error {
+	_, _, err := e.backupWithOutput(ctx, cmd, label)
+	return err
+}
+
+// backupWithOutput 执行一次 restic backup 并返回快照 ID 与截断至 capBuffer 上限的完整原始输出，
+// 供物理增量失败分类使用（避免 restic --json 末尾多行输出将 pg_basebackup 的报错信息截断）。
+func (e *execution) backupWithOutput(ctx context.Context, cmd cmdbuild.Cmd, label string) (string, string, error) {
 	res := &resticResult{}
 	// 生成快照阶段从已完成的总量重新算起：文件任务的 restic 要读一遍整个镜像，不能停在 rsync 的传输量上
 	e.progressMu.Lock()
 	e.stageMax = e.committed
 	e.progressMu.Unlock()
 	w := e.log.resticWriter(res, func(done int64) { e.progress(e.committed + done) })
-	code, err := e.exec(ctx, cmd, w)
+	raw := newCapBuffer()
+	code, err := e.exec(ctx, cmd, io.MultiWriter(w, raw))
 	w.Flush()
 	if res.snapshotID != "" && (err != nil || code != 0) {
 		e.orphans = append(e.orphans, res.snapshotID)
 	}
+	rawOut := raw.buf.String()
 	if err != nil {
-		return err
+		return "", rawOut, err
 	}
 	switch {
 	case code == resticIncomplete:
-		return fmt.Errorf("%s失败：快照不完整，部分文件无法读取（restic 退出码 3）", label)
+		return "", rawOut, fmt.Errorf("%s失败：快照不完整，部分文件无法读取（restic 退出码 3）", label)
 	case code != 0:
-		return fmt.Errorf("%s失败：导出命令或 restic 以退出码 %d 结束", label, code)
+		return "", rawOut, fmt.Errorf("%s失败：导出命令或 restic 以退出码 %d 结束", label, code)
 	case res.snapshotID == "":
-		return fmt.Errorf("%s失败：restic 没有报告快照 ID", label)
+		return "", rawOut, fmt.Errorf("%s失败：restic 没有报告快照 ID", label)
 	}
 	e.run.SnapshotIDs = append(e.run.SnapshotIDs, res.snapshotID)
 	e.committed += res.processed
 	e.run.BytesProcessed = e.committed // 精确值取代实时进度
 	e.run.BytesAdded += res.added
 	e.save()
-	return nil
+	return res.snapshotID, rawOut, nil
 }
 
-// forget 按任务的保留规则删除过期快照（只限本任务的标签；空间回收交给每周维护）
-func (e *execution) forget(ctx context.Context) error {
-	policy, err := e.job.Retention().ForgetArgs()
-	if err != nil {
-		return err
+// forget 按任务的保留规则与物理链祖先保护删除过期快照（只限本任务的标签；空间回收交给每周维护）。
+// 返回的 warn 非空表示存在物理链元数据不可判定等保守跳过告警。
+func (e *execution) forget(ctx context.Context) (string, error) {
+	policy := e.job.Retention()
+	if err := policy.Validate(); err != nil {
+		return "", err
 	}
-	res, err := runForget(ctx, func(ctx context.Context, cmd cmdbuild.Cmd, w io.Writer) (int, error) {
-		return e.exec(ctx, cmd, w)
-	}, e.repo, e.job.ID, policy, true)
+	snaps, locked, lockOut, err := listJobSnapshots(ctx, e.exec, e.repo, e.job.ID)
 	if err != nil {
-		return err
+		return "", err
+	}
+	if locked {
+		e.log.warnf("restic 报告仓库已被占用：%s", lockOut)
+		return "", errRepoBusy
+	}
+	part, err := partitionJobSnapshots(ctx, snaps, e.run.ID)
+	if err != nil {
+		return "", err
+	}
+	loc := setting_entity.Default().Location()
+	if e.setting != nil {
+		loc = e.setting.Location()
+	}
+	res, err := evaluateAndForget(ctx, e.exec, e.repo, policy, part.valid, loc, true)
+	if err != nil {
+		return "", err
+	}
+	for _, w := range res.warnings {
+		e.log.warnf("%s", w)
+	}
+	warn := strings.Join(res.warnings, "；")
+	if warn == "" && len(res.undecidable) > 0 {
+		warn = "存在物理链元数据不可判定的快照，已跳过对应删除"
+		e.log.warnf("%s", warn)
 	}
 	if res.locked {
 		// 原始输出只进日志：原因与步骤说明用人话，免得「可以用 unlock 清锁」的提示被照做
 		e.log.warnf("restic 报告仓库已被占用：%s", res.lockOutput)
-		return errRepoBusy
+		return warn, errRepoBusy
 	}
 	e.log.infof("按保留规则删除了 %d 个过期快照", res.removed)
-	return nil
+	return warn, nil
 }
 
 // deferForget 把这次没做成的清理记在任务上，等存储位置空闲时补做。
@@ -564,14 +633,26 @@ func (e *execution) deferForget(ctx context.Context) {
 	}
 }
 
-// rollback 失败的运行不能留下快照：删除本次已生成或已报告的快照，
+// rollback 失败的运行不能留下快照与暂存清单：删除本次已生成或已报告的快照，
 // 并按本次运行的标签再查一遍，捕获已写入但没来得及报告 ID 的快照。运行的 ctx 可能已结束，使用独立的时限。
 func (e *execution) rollback() {
-	if e.repo.Backend == nil {
-		return
-	}
+	_ = e.rollbackWithStatus()
+}
+
+// rollbackWithStatus 执行回滚并返回是否确认已清理干净。
+// 返回 nil 表示确认本次运行没有留下任何半成品快照（或已全部删除成功）；
+// 返回非 nil 表示查询或删除残留快照失败/撞锁，增量降级流程必须据此中止降级。
+func (e *execution) rollbackWithStatus() error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
+
+	// 暂存状态只在确认不回滚后才写入数据库，回滚时直接丢弃即可
+	e.stagedState = nil
+	if e.repo.Backend == nil {
+		return nil
+	}
+
+	var queryErr error
 	ids := append(append([]string{}, e.run.SnapshotIDs...), e.orphans...)
 	if cmd, err := cmdbuild.ResticSnapshots(e.repo, []string{e.jobTag(), e.runTag()}); err == nil {
 		out := newCapBuffer()
@@ -579,35 +660,55 @@ func (e *execution) rollback() {
 			ids = append(ids, parseSnapshotIDs(out.buf.Bytes())...)
 		} else {
 			e.log.warnf("查询本次运行留下的快照失败：%s", out.tail())
+			switch {
+			case err != nil:
+				queryErr = err
+			case resticrepo.Locked(code, out.tail()):
+				queryErr = errRepoBusy
+				if merr := job_repo.Job().MarkForgetPending(ctx, e.job.ID, e.now().Unix()); merr != nil {
+					e.log.errorf("标记待清理失败：%v", merr)
+				}
+			default:
+				queryErr = fmt.Errorf("查询本次运行留下的快照失败（退出码 %d）：%s", code, out.tail())
+			}
 		}
+	} else {
+		queryErr = err
 	}
+
 	e.run.SnapshotIDs = []string{}
+	e.orphans = nil
 	e.mirror = ""
 	ids = uniqueIDs(ids)
+
 	if len(ids) == 0 {
-		return
+		return queryErr
 	}
 	// 与按保留规则的 forget 一样先等一会儿锁：同一存储位置上的并发备份持有非独占锁
-	cmd, err := forgetIDs(e.repo, ids, forgetRetryLock)
+	cmd, err := cmdbuild.ResticForgetIDs(e.repo, ids, forgetRetryLock)
 	if err != nil {
 		e.log.errorf("无法删除本次运行留下的快照 %s：%v", strings.Join(ids, " "), err)
-		return
+		return err
 	}
 	out := newCapBuffer()
 	code, err := e.exec(ctx, cmd, out)
 	if err == nil && code != 0 && resticrepo.Locked(code, out.tail()) {
 		// 仍被别的备份占着：快照带着本次运行的标签，运行记为失败后由空闲时的补做删除
 		e.log.warnf("存储位置正被其他备份占用，本次运行留下的快照 %s 稍后自动删除", strings.Join(ids, " "))
-		if err := job_repo.Job().MarkForgetPending(ctx, e.job.ID, e.now().Unix()); err != nil {
-			e.log.errorf("标记待清理失败，请在存储位置手动删除快照 %s：%v", strings.Join(ids, " "), err)
+		if merr := job_repo.Job().MarkForgetPending(ctx, e.job.ID, e.now().Unix()); merr != nil {
+			e.log.errorf("标记待清理失败，请在存储位置手动删除快照 %s：%v", strings.Join(ids, " "), merr)
 		}
-		return
+		return fmt.Errorf("存储位置正被其他备份占用，无法删除快照 %s：%w", strings.Join(ids, " "), errRepoBusy)
 	}
 	if err != nil || code != 0 {
 		e.log.errorf("删除本次运行留下的快照 %s 失败，请在存储位置手动删除：%s", strings.Join(ids, " "), out.tail())
-		return
+		if err != nil {
+			return err
+		}
+		return forgetFailed(code, out.tail())
 	}
 	e.log.warnf("本次运行失败，已删除它留下的快照 %s", strings.Join(ids, " "))
+	return queryErr
 }
 
 // finish 清空镜像（按设置）→ 记录 → 通知；通知失败时在记录里注明

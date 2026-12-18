@@ -3,6 +3,7 @@ package job_svc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -22,7 +23,7 @@ const probeTimeout = 45 * time.Second
 // paths 不在这里：它决定的是「备份什么」，不是「能不能连上」。留在里面会让路径框还空着时
 // 测试连接直接报「请至少填写一个要备份的路径」，也就永远跑不到目录可读那一项。
 var connectionFields = map[string]bool{
-	"source_type": true, "server_id": true, "conn_mode": true, "db_host": true, "db_port": true,
+	"source_type": true, "backup_mode": true, "server_id": true, "conn_mode": true, "db_host": true, "db_port": true,
 	"db_user": true, "db_password": true, "auth_db": true,
 }
 
@@ -184,8 +185,11 @@ func (s *jobSvc) testConnection(ctx context.Context, req *jobapi.TestRequest) (*
 	return b.response(), nil
 }
 
-// checkDatabase 数据库的可达、认证、权限三项；SSH 不通时全部跳过
+// checkDatabase 数据库的可达、认证、权限三项（增量模式走增量引擎的专属前置检查）；SSH 不通时全部跳过
 func (s *jobSvc) checkDatabase(ctx context.Context, j *job_entity.Job, addr string, sshOK bool, b *checkBuilder) error {
+	if j.IsIncremental() {
+		return s.checkIncremental(ctx, j, addr, sshOK, b)
+	}
 	const (
 		reachLabel = "数据库可达"
 		authLabel  = "认证通过"
@@ -227,6 +231,47 @@ func (s *jobSvc) checkDatabase(ctx context.Context, j *job_entity.Job, addr stri
 	return nil
 }
 
+// checkIncremental 增量模式连接前置检查：数据库可达与认证通过后，由任务数据源对应的增量引擎逐项检查自己的前置条件
+func (s *jobSvc) checkIncremental(ctx context.Context, j *job_entity.Job, addr string, sshOK bool, b *checkBuilder) error {
+	const (
+		reachLabel = "数据库可达"
+		authLabel  = "认证通过"
+	)
+	eng := preflightFor(j.SourceType)
+	if eng == nil {
+		return fmt.Errorf("数据源 %q 不支持增量备份前置检查", j.SourceType)
+	}
+	if !sshOK {
+		b.skip(jobapi.CheckDBReach, reachLabel)
+		b.skip(jobapi.CheckDBAuth, authLabel)
+		eng.skip(b)
+		return nil
+	}
+	tgt, err := s.target(j, addr)
+	if err != nil {
+		return err
+	}
+	d, err := eng.diagnose(ctx, s, tgt)
+	if err != nil {
+		return err
+	}
+	switch {
+	case d.Reach != nil:
+		b.fail(jobapi.CheckDBReach, reachLabel, d.Reach.Message, "")
+		b.skip(jobapi.CheckDBAuth, authLabel)
+		eng.skip(b)
+	case d.Auth != nil:
+		b.ok(jobapi.CheckDBReach, reachLabel, "")
+		b.fail(jobapi.CheckDBAuth, authLabel, d.Auth.Message, "")
+		eng.skip(b)
+	default:
+		b.ok(jobapi.CheckDBReach, reachLabel, "")
+		b.ok(jobapi.CheckDBAuth, authLabel, "")
+		eng.evaluate(ctx, s, j, d, b)
+	}
+	return nil
+}
+
 // checkRepo 目标存储位置存在且已挂载
 func (s *jobSvc) checkRepo(ctx context.Context, repoID int64) *jobapi.CheckItem {
 	const label = "存储位置可达、已挂载"
@@ -248,6 +293,9 @@ type checkBuilder struct{ items []*jobapi.CheckItem }
 func (b *checkBuilder) add(c *jobapi.CheckItem) { b.items = append(b.items, c) }
 func (b *checkBuilder) ok(key, label, detail string) {
 	b.add(&jobapi.CheckItem{Key: key, Label: label, OK: true, Reason: detail})
+}
+func (b *checkBuilder) warn(key, label, reason, fix string) {
+	b.add(&jobapi.CheckItem{Key: key, Label: label, OK: true, Warning: true, Reason: reason, Fix: fix})
 }
 func (b *checkBuilder) skip(key, label string) {
 	b.add(&jobapi.CheckItem{Key: key, Label: label, Skipped: true, Reason: "前面的检查没有通过，已跳过"})
