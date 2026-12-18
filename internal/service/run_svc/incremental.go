@@ -24,13 +24,14 @@ type IncrementalEngine interface {
 	// Plan 按引擎规则决定本次做全量还是增量。validSnaps 已排除失败运行的残余快照；
 	// prev 是上一次成功后保存的状态（nil 表示没有）；fullIntervalDays 为 0 表示不自动全量
 	Plan(now time.Time, fullIntervalDays int, ins Inspection, validSnaps []repoSnapshot, prev *SavedState) (Plan, error)
-	// Build 构造本次备份命令与日志标签。prev 在增量时非空；env 提供运行引擎的仓库与本次运行标签
-	Build(p Plan, conn cmdbuild.DBConn, prev *SavedState, tmpDir string, env BuildEnv) (cmd cmdbuild.Cmd, label string, err error)
+	// Build 构造本次备份命令与日志标签；增量所需的上一次状态由引擎在 Plan 时放进 Plan.Engine。
+	// env 提供运行引擎的仓库与本次运行标签
+	Build(p Plan, conn cmdbuild.DBConn, tmpDir string, env BuildEnv) (cmd cmdbuild.Cmd, label string, err error)
 	// StateAfter 备份成功后抽出下一次增量需要的状态；返回 nil 表示不需要保存
 	StateAfter(ctx context.Context, p Plan, ins Inspection, tmpDir string) ([]byte, error)
 	// ClassifyFailure 增量备份命令失败后归类：返回可降级为全量的原因（空表示运行期错误、不降级）、
 	// 持久性配置失效时的运行警告，以及复检后的最新 Inspection
-	ClassifyFailure(ctx context.Context, conn cmdbuild.DBConn, p Plan, prev *SavedState, output string) (downgradeReason, warning string, refreshed Inspection)
+	ClassifyFailure(ctx context.Context, conn cmdbuild.DBConn, p Plan, output string) (downgradeReason, warning string, refreshed Inspection)
 	// EncodeState 把链节点、快照 ID 与引擎 payload 打包成要保存的状态
 	EncodeState(node chain.Node, snapshotID string, payload []byte) ([]byte, error)
 	// ParseState 从已保存的状态里解出链节点、快照 ID 与引擎 payload

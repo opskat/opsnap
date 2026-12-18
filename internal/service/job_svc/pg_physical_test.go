@@ -1,7 +1,10 @@
 package job_svc
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -10,6 +13,12 @@ import (
 	"github.com/opskat/opsnap/internal/model/entity/job_entity"
 	"github.com/opskat/opsnap/internal/repository/backupstate_repo"
 )
+
+// logicalOnlyProbe 只支持逻辑导出探测、不支持物理前置检查的探测替身
+type logicalOnlyProbe struct{}
+
+func (logicalOnlyProbe) ListDatabases(context.Context, Target) ([]Database, error) { return nil, nil }
+func (logicalOnlyProbe) Diagnose(context.Context, Target) Diagnosis                { return Diagnosis{} }
 
 func okPGPhysicalDiagnosis() PGPhysicalDiagnosis {
 	return PGPhysicalDiagnosis{
@@ -214,6 +223,31 @@ func TestConnectionPostgresPhysical(t *testing.T) {
 			assert.True(t, checkOf(t, resp, key).Skipped, key)
 		}
 	})
+	t.Run("取不到物理前置检查的探测实现时整个测试请求报错，不把可达与认证标为通过", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			probes func(string) (Probe, error)
+		}{
+			{"探测实现返回错误", func(string) (Probe, error) { return nil, errors.New("探测不可用") }},
+			{"探测实现不支持物理前置检查", func(string) (Probe, error) { return logicalOnlyProbe{}, nil }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				svc := NewJob(Deps{
+					Now:      func() time.Time { return f.now },
+					Tunnel:   f.tunnel.open,
+					Probes:   tc.probes,
+					PGClient: func(context.Context) PGClientInfo { return PGClientInfo{Found: true, Major: 18, SupportsInc: true} },
+					OpenFS: func(context.Context, int64) (Browser, func(), error) {
+						return okPaths{}, func() {}, nil
+					},
+				})
+				resp, err := svc.Test(f.ctx, jobapi.NewTestRequest(0, ptr(physInput())))
+				require.Error(t, err)
+				assert.Nil(t, resp)
+			})
+		}
+	})
+
 	t.Run("全部前置检查通过", func(t *testing.T) {
 		f.probe.pgPhysical = okPGPhysicalDiagnosis()
 		f.pgClient = PGClientInfo{Found: true, Major: 18, SupportsInc: true}

@@ -71,14 +71,14 @@ func TestRestoreCommandForChain(t *testing.T) {
 		nodes := []*snapshot.ChainNode{
 			{ID: "aaaa", ShortID: "aaaaaaaa", Kind: chain.KindFull, Seq: 1, Filename: "pg-main-full-1-aaaaaaaa.tar"},
 		}
-		got := restoreCommandForChain("pg-physical", nodes)
+		got := restoreCommandForChain("pg-physical", "7000000000000000000/18", nodes)
 		assert.Contains(t, got, "pg-main-full-1-aaaaaaaa.tar")
 		assert.NotContains(t, got, "pg_combinebackup", "单全量节点不需要合并")
 		assert.Contains(t, got, "chmod 0700")
 		assert.Contains(t, got, "standby.signal")
 		assert.Contains(t, got, "recovery.signal")
 		assert.Contains(t, got, "-c listen_addresses=127.0.0.1 -c port=<临时端口> -c archive_mode=off -c archive_command='' -c restore_command='' -c ssl=off")
-		assert.Contains(t, got, "PostgreSQL 相同主版本")
+		assert.Contains(t, got, "请在与备份时相同的 PostgreSQL 18 主版本及兼容 libc/架构的环境中执行")
 		assert.NotContains(t, got, "PASSWORD")
 	})
 
@@ -88,7 +88,7 @@ func TestRestoreCommandForChain(t *testing.T) {
 			{ID: "bbbb", ShortID: "bbbbbbbb", Kind: chain.KindInc, Seq: 2, Filename: "pg-main-inc-2-bbbbbbbb.tar"},
 			{ID: "cccc", ShortID: "cccccccc", Kind: chain.KindInc, Seq: 3, Filename: "pg-main-inc-3-cccccccc.tar"},
 		}
-		got := restoreCommandForChain("pg-physical", nodes)
+		got := restoreCommandForChain("pg-physical", "7000000000000000000/18", nodes)
 		assert.Contains(t, got, "pg-main-full-1-aaaaaaaa.tar")
 		assert.Contains(t, got, "pg-main-inc-2-bbbbbbbb.tar")
 		assert.Contains(t, got, "pg-main-inc-3-cccccccc.tar")
@@ -111,7 +111,15 @@ func TestRestoreCommandForChain(t *testing.T) {
 		assert.NotContains(t, got, "PASSWORD")
 	})
 
+	t.Run("身份里取不到主版本时仍提醒使用相同主版本", func(t *testing.T) {
+		nodes := []*snapshot.ChainNode{
+			{ID: "aaaa", ShortID: "aaaaaaaa", Kind: chain.KindFull, Seq: 1, Filename: "pg-main-full-1-aaaaaaaa.tar"},
+		}
+		got := restoreCommandForChain("pg-physical", "", nodes)
+		assert.Contains(t, got, "请在与备份时相同主版本的 PostgreSQL 及兼容 libc/架构的环境中执行")
+	})
+
 	t.Run("空链返回空字符串", func(t *testing.T) {
-		assert.Empty(t, restoreCommandForChain("pg-physical", nil))
+		assert.Empty(t, restoreCommandForChain("pg-physical", "7000000000000000000/18", nil))
 	})
 }

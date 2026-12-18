@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -141,9 +142,28 @@ func inspectPGReal(ctx context.Context, conn cmdbuild.DBConn) (PGPhysicalInfo, e
 	return info, nil
 }
 
-// Inspect 见 IncrementalEngine；返回的 Inspection 即 PGPhysicalInfo
+// Inspect 见 IncrementalEngine；返回的 Inspection 即 PGPhysicalInfo。
+// 不受支持的服务端在这里就失败，运行引擎不会再去访问仓库
 func (pgPhysicalEngine) Inspect(ctx context.Context, conn cmdbuild.DBConn) (Inspection, error) {
-	return inspectPG(ctx, conn)
+	info, err := inspectPG(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPGSupported(info); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+// checkPGSupported 物理增量对服务端的硬性门槛：主版本足够新且能取到集群系统标识
+func checkPGSupported(ins PGPhysicalInfo) error {
+	if ins.PGMajor < pgphysical.MinPGMajor {
+		return fmt.Errorf("PostgreSQL 服务端主版本为 %d，物理增量备份需要 PostgreSQL %d 及以上", ins.PGMajor, pgphysical.MinPGMajor)
+	}
+	if ins.SystemID == "" {
+		return errors.New("未能获取 PostgreSQL 集群系统标识（system_identifier）")
+	}
+	return nil
 }
 
 // ---- 选链 ----
@@ -196,8 +216,8 @@ func fullPlan(now time.Time, ins PGPhysicalInfo, logMsg string, isDowngrade bool
 func (pgPhysicalEngine) Plan(now time.Time, fullIntervalDays int, rawIns Inspection, validSnaps []repoSnapshot, prev *SavedState) (Plan, error) {
 	ins := rawIns.(PGPhysicalInfo)
 	// 版本门槛在选链入口再判一次：无论检查结果来自真实连接还是替身，都不允许给不受支持的版本排计划
-	if ins.PGMajor < pgphysical.MinPGMajor || ins.SystemID == "" {
-		return Plan{}, fmt.Errorf("PostgreSQL 服务端主版本为 %d，物理增量备份需要 PostgreSQL %d 及以上", ins.PGMajor, pgphysical.MinPGMajor)
+	if err := checkPGSupported(ins); err != nil {
+		return Plan{}, err
 	}
 	nodes := make(map[string]chain.Node)
 	snapByID := make(map[string]repoSnapshot)
@@ -301,7 +321,7 @@ func (pgPhysicalEngine) Plan(now time.Time, fullIntervalDays int, rawIns Inspect
 // → restic backup --stdin-from-command。env.Self 是 opsnap 可执行文件路径，供包装子命令启动。
 
 // Build 见 IncrementalEngine
-func (pgPhysicalEngine) Build(p Plan, conn cmdbuild.DBConn, prev *SavedState, tmpDir string, env BuildEnv) (cmdbuild.Cmd, string, error) {
+func (pgPhysicalEngine) Build(p Plan, conn cmdbuild.DBConn, tmpDir string, env BuildEnv) (cmdbuild.Cmd, string, error) {
 	extra, _ := p.Engine.(*pgPlanExtra)
 	var prevManifestPath string
 	if p.Node.Kind == chain.KindInc {
@@ -357,7 +377,7 @@ func (pgPhysicalEngine) StateAfter(ctx context.Context, p Plan, rawIns Inspectio
 
 // ClassifyFailure 见 IncrementalEngine。优先通过 SQL 复检判定，不依赖服务端本地化错误文案；
 // 仅在复检正常连接后辅以客户端英文错误特征判断。
-func (pgPhysicalEngine) ClassifyFailure(ctx context.Context, conn cmdbuild.DBConn, p Plan, prev *SavedState, output string) (string, string, Inspection) {
+func (pgPhysicalEngine) ClassifyFailure(ctx context.Context, conn cmdbuild.DBConn, p Plan, output string) (string, string, Inspection) {
 	extra, _ := p.Engine.(*pgPlanExtra)
 	if ctx.Err() != nil || extra == nil || extra.prevManifestInfo == nil {
 		return "", "", nil
@@ -384,7 +404,8 @@ func (pgPhysicalEngine) ClassifyFailure(ctx context.Context, conn cmdbuild.DBCon
 	if !strings.EqualFold(reInfo.SummarizeWAL, "on") {
 		return warnSummarizeWALOff, warnSummarizeWALOff, reInfo
 	}
-	if reInfo.SystemID != extra.prevManifestInfo.SystemID {
+	// p.Node.Identity 是本次运行开始时预检得到的集群标识与主版本（增量计划已确认与参考快照一致）
+	if pgphysical.Identity(reInfo.SystemID, reInfo.PGMajor) != p.Node.Identity {
 		return "集群标识或 PostgreSQL 主版本发生变化", "", reInfo
 	}
 	if ok, walReason := walSummaryCovers(reInfo, extra.prevManifestInfo); !ok {

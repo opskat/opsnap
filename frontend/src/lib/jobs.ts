@@ -55,7 +55,7 @@ export const COMPRESSION_LABEL: Record<JobCompression, string> = { auto: "自动
 /** PostgreSQL 的备份方式；其他数据源始终是逻辑导出 */
 export const BACKUP_MODE_LABEL: Record<JobBackupMode, string> = {
   logical: "逻辑导出",
-  incremental: "增量（整集群）",
+  incremental: "物理增量（整集群）",
 };
 /** 全量间隔默认值，与后端 DefaultFullIntervalDays 一致 */
 export const DEFAULT_FULL_INTERVAL_DAYS = 7;

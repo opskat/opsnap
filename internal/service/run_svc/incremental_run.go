@@ -83,7 +83,7 @@ func (e *execution) exportIncremental(ctx context.Context, eng IncrementalEngine
 		e.log.infof("%s", plan.LogMsg)
 	}
 
-	st, backupFailed, outTail, runErr := e.runIncrementalOnce(ctx, eng, dbConn, ins, plan, prev, tmpDir)
+	st, backupFailed, outTail, runErr := e.runIncrementalOnce(ctx, eng, dbConn, ins, plan, tmpDir)
 	if runErr == nil {
 		e.stagedState = st
 		return plan.Warning, nil
@@ -94,7 +94,7 @@ func (e *execution) exportIncremental(ctx context.Context, eng IncrementalEngine
 	if !backupFailed || plan.Node.Kind != chain.KindInc || ctx.Err() != nil {
 		return "", runErr
 	}
-	reason, warn, refreshed := eng.ClassifyFailure(ctx, dbConn, plan, prev, outTail)
+	reason, warn, refreshed := eng.ClassifyFailure(ctx, dbConn, plan, outTail)
 	if reason == "" {
 		return "", runErr
 	}
@@ -127,7 +127,7 @@ func (e *execution) exportIncremental(ctx context.Context, eng IncrementalEngine
 	fullPlan.IsDowngrade = true
 	fullPlan.LogMsg = downgradeLog
 	fullPlan.Warning = warn
-	st, _, _, fullErr := e.runIncrementalOnce(ctx, eng, dbConn, refreshed, fullPlan, nil, tmpDir)
+	st, _, _, fullErr := e.runIncrementalOnce(ctx, eng, dbConn, refreshed, fullPlan, tmpDir)
 	if fullErr != nil {
 		return "", fullErr
 	}
@@ -195,13 +195,12 @@ func (e *execution) runIncrementalOnce(
 	dbConn cmdbuild.DBConn,
 	ins Inspection,
 	plan Plan,
-	prev *SavedState,
 	tmpDir string,
 ) (st *SavedState, backupFailed bool, outTail string, err error) {
 	if err := plan.Node.Validate(); err != nil {
 		return nil, false, "", fmt.Errorf("增量备份链元数据无效：%w", err)
 	}
-	cmd, label, err := eng.Build(plan, dbConn, prev, tmpDir, BuildEnv{Self: e.s.d.Self, Repo: e.repo, Tags: e.tags()})
+	cmd, label, err := eng.Build(plan, dbConn, tmpDir, BuildEnv{Self: e.s.d.Self, Repo: e.repo, Tags: e.tags()})
 	if err != nil {
 		return nil, false, "", fmt.Errorf("构造增量备份命令失败：%w", err)
 	}

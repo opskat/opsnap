@@ -391,7 +391,7 @@ export function ChainPanel({ jobId, snapshot }: { jobId: number; snapshot: Snaps
           <span className="font-medium num">{fmtSnapshotTime(restoreTime)}</span>
           <span className="rounded bg-sunken px-1.5 py-0.5 text-[11px] text-ink-2">{chainKindLabel(info)}</span>
           <span className="text-[11px] text-ink-3">{chainLabel(info)}</span>
-          {info.engine && <span className="text-[11px] text-ink-3">{engineLabel(info.engine)}</span>}
+          {info.engine && <span className="text-[11px] text-ink-3">{engineLabel(info.engine, info.identity)}</span>}
         </span>
         <Mono className="text-xs text-ink-3">{snapshot.short_id}</Mono>
       </div>

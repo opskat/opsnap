@@ -11,10 +11,17 @@ export const REASON_LABEL: Record<SnapshotReason, string> = {
 
 const CHAIN_KIND_LABEL: Record<string, string> = { full: "全量", inc: "增量" };
 
+/** 各增量引擎按链的集群身份生成展示名；PostgreSQL 的身份是「system_identifier/主版本」 */
+const CHAIN_ENGINE_LABEL: Record<string, (identity: string) => string> = {
+  "pg-physical": (identity) => {
+    const major = identity.split("/")[1] ?? "";
+    return /^\d+$/.test(major) ? `PostgreSQL ${major}` : "PostgreSQL";
+  },
+};
+
 /** 增量引擎的展示名；未登记的引擎（例如升级后端后新接入的引擎）直接显示引擎名 */
-export const CHAIN_ENGINE_LABEL: Record<string, string> = { "pg-physical": "PostgreSQL" };
-export function engineLabel(engine: string): string {
-  return CHAIN_ENGINE_LABEL[engine] ?? engine;
+export function engineLabel(engine: string, identity = ""): string {
+  return CHAIN_ENGINE_LABEL[engine]?.(identity) ?? engine;
 }
 
 /** 增量快照按单个快照自身的标签判定，不能按任务当前的备份方式一刀切 */

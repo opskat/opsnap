@@ -16,8 +16,9 @@ import (
 // incrementalPreflight 一种增量引擎在「测试连接」时的专属前置检查。通用层只负责可达与认证两项，
 // 其余项目由引擎自己列出；接口只认识 checkBuilder，不认识任何具体数据库
 type incrementalPreflight interface {
-	// diagnose 采集引擎需要的服务端信息；Reach/Auth 非空表示连不上或认证失败，其余字段可不填
-	diagnose(ctx context.Context, s *jobSvc, t Target) PGPhysicalDiagnosis
+	// diagnose 采集引擎需要的服务端信息；Reach/Auth 非空表示连不上或认证失败，其余字段可不填。
+	// 返回 error 表示探测本身无法进行（例如没有对应的探测实现），整个测试请求失败
+	diagnose(ctx context.Context, s *jobSvc, t Target) (PGPhysicalDiagnosis, error)
 	// skip 前面的检查没通过时，把引擎自己的项目全部标为跳过
 	skip(b *checkBuilder)
 	// evaluate 在可达与认证通过后逐项评估引擎前置条件；s 提供引擎需要的注入点（例如内置客户端检查）
@@ -37,16 +38,16 @@ func preflightFor(sourceType string) incrementalPreflight {
 // pgPhysicalPreflight PostgreSQL 物理增量的前置检查
 type pgPhysicalPreflight struct{}
 
-func (pgPhysicalPreflight) diagnose(ctx context.Context, s *jobSvc, t Target) PGPhysicalDiagnosis {
+func (pgPhysicalPreflight) diagnose(ctx context.Context, s *jobSvc, t Target) (PGPhysicalDiagnosis, error) {
 	probe, err := s.probes(job_entity.SourcePostgres)
 	if err != nil {
-		return PGPhysicalDiagnosis{QueryErr: err.Error()}
+		return PGPhysicalDiagnosis{}, err
 	}
 	pp, ok := probe.(PGPhysicalProbe)
 	if !ok {
-		return PGPhysicalDiagnosis{QueryErr: "数据源没有 PostgreSQL 物理备份探测"}
+		return PGPhysicalDiagnosis{}, fmt.Errorf("数据源 %q 不支持物理模式前置检查", job_entity.SourcePostgres)
 	}
-	return pp.DiagnosePGPhysical(ctx, t)
+	return pp.DiagnosePGPhysical(ctx, t), nil
 }
 
 func (pgPhysicalPreflight) skip(b *checkBuilder) {

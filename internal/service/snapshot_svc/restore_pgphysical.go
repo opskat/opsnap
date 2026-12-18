@@ -9,28 +9,29 @@ import (
 	"github.com/opskat/opsnap/internal/pkg/pgphysical"
 )
 
-// pgphysicalArchivePath PostgreSQL 物理归档在快照内的路径
-const pgphysicalArchivePath = "postgres/physical.tar"
-
 func init() {
-	registerArchivePath(pgphysical.Engine, pgphysicalArchivePath)
+	registerArchivePath(pgphysical.Engine, pgphysical.SnapshotPath)
 	registerChainRestore(pgphysical.Engine, pgphysicalRestoreCommand)
 }
 
-// physicalRestoreCommand 生成 PostgreSQL 物理备份链的可复制安全恢复步骤。
+// pgphysicalRestoreCommand 生成 PostgreSQL 物理备份链的可复制安全恢复步骤。
 //   - 全量且无祖先节点时直接使用解压目录，省略 pg_combinebackup；
 //   - 含增量节点时先按链顺序解压到各自目录、用 pg_combinebackup 合并，再调整最终数据目录权限并启动隔离临时实例；
-//   - 示例中不含任何凭据，并显式提醒不可覆盖线上库、仅能恢复到所选备份完成时间点。
-func pgphysicalRestoreCommand(nodes []*snapshot.ChainNode) string {
+//   - 示例中不含任何凭据，并显式提醒不可覆盖线上库、仅能恢复到所选备份完成时间点；
+//   - 从链的集群身份里取出主版本写进提醒，取不到时只提醒使用相同主版本。
+func pgphysicalRestoreCommand(identity string, nodes []*snapshot.ChainNode) string {
 	if len(nodes) == 0 {
 		return ""
 	}
-	verHint := "PostgreSQL 相同主版本"
+	verHint := "与备份时相同主版本的 PostgreSQL "
+	if major := pgphysical.MajorOf(identity); major > 0 {
+		verHint = fmt.Sprintf("与备份时相同的 PostgreSQL %d 主版本", major)
+	}
 
 	var lines []string
 	lines = append(lines,
 		"# 注意：以下步骤仅恢复到所选快照的备份完成时间点，不能恢复到两次备份之间的任意时刻。",
-		fmt.Sprintf("# 请在与备份时相同的 %s 及兼容 libc/架构的环境中执行，切勿直接覆盖线上数据库目录。", verHint),
+		fmt.Sprintf("# 请在%s及兼容 libc/架构的环境中执行，切勿直接覆盖线上数据库目录。", verHint),
 		"",
 	)
 

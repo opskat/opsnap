@@ -251,7 +251,10 @@ func (s *jobSvc) checkIncremental(ctx context.Context, j *job_entity.Job, addr s
 	if err != nil {
 		return err
 	}
-	d := eng.diagnose(ctx, s, tgt)
+	d, err := eng.diagnose(ctx, s, tgt)
+	if err != nil {
+		return err
+	}
 	switch {
 	case d.Reach != nil:
 		b.fail(jobapi.CheckDBReach, reachLabel, d.Reach.Message, "")

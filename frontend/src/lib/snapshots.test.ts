@@ -7,6 +7,7 @@ import {
   fmtSnapshotTime,
   noFullIntervalWarning,
   chainKindLabel,
+  engineLabel,
   pickedSummary,
   rootPath,
   withoutDescendants,
@@ -44,6 +45,13 @@ describe("快照辅助函数", () => {
     expect(chainLabel({ chain_id: "chain-a", seq: 1 })).toBe("链 chain-a · 第 1 个");
     expect(chainLabel({ chain_id: "chain-a", seq: 0 })).toBe("链 chain-a");
     expect(chainLabel({ chain_id: "", seq: 0 })).toBe("链未知");
+  });
+
+  it("增量引擎的展示名：PostgreSQL 带上身份里的主版本，未登记引擎显示原名", () => {
+    expect(engineLabel("pg-physical", "7000000000000000000/18")).toBe("PostgreSQL 18");
+    expect(engineLabel("pg-physical", "")).toBe("PostgreSQL");
+    expect(engineLabel("pg-physical", "7000000000000000000/x")).toBe("PostgreSQL");
+    expect(engineLabel("mysql-binlog", "abc")).toBe("mysql-binlog");
   });
 
   it("只有物理模式且全量间隔为 0 时才持续显示不自动全量的警告", () => {

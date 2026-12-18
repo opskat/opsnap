@@ -890,7 +890,7 @@ describe("PostgreSQL 备份方式", () => {
     expect(text(row("来源"))).toContain("superdog");
     const reads = m.find("POST", "/jobs/databases").length;
 
-    await user.click(within(modes).getByRole("radio", { name: "增量（整集群）" }));
+    await user.click(within(modes).getByRole("radio", { name: "物理增量（整集群）" }));
     expect(screen.queryByRole("group", { name: "库" })).not.toBeInTheDocument();
     expect(screen.getByText("备份整个 PostgreSQL 集群，不能选择单个数据库。")).toBeInTheDocument();
     expect(text(row("来源"))).toContain("整个集群");

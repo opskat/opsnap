@@ -398,6 +398,7 @@ describe("快照页：物理快照", () => {
 
     expect(await screen.findByText("恢复时间点")).toBeInTheDocument();
     expect(screen.getByText("今天 14:16")).toBeInTheDocument();
+    expect(screen.getByText("PostgreSQL 18")).toBeInTheDocument();
     const chain = screen.getByRole("list", { name: "恢复链" });
     const rows = within(chain).getAllByRole("listitem");
     expect(rows).toHaveLength(3);

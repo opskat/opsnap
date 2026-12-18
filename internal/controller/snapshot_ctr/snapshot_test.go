@@ -703,6 +703,7 @@ func TestPhysicalSnapshotsListAndChain(t *testing.T) {
 
 	assert.Equal(t, job_entity.BackupModeIncremental, resp.BackupMode)
 	assert.Equal(t, 0, resp.FullIntervalDays)
+	assert.Equal(t, "pg-physical", resp.IncrementalEngine)
 	require.Len(t, resp.Snapshots, 4)
 
 	byID := map[string]*snapapi.Item{}

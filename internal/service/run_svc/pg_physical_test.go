@@ -43,7 +43,7 @@ func TestPGPhysicalBuildRequiresIncrementalManifest(t *testing.T) {
 	eng := pgPhysicalEngine{}
 	inc := chain.Node{Engine: pgphysical.Engine, Kind: chain.KindInc, ChainID: "chain", Seq: 2, ParentID: "parent", Identity: pgphysical.Identity(testPGSysID, 18)}
 	for _, engineExtra := range []any{nil, &pgPlanExtra{}} {
-		_, _, err := eng.Build(Plan{Node: inc, Engine: engineExtra}, cmdbuild.DBConn{Host: "db", Port: 5432, User: "backup"}, nil, t.TempDir(), BuildEnv{Self: "/opt/opsnap/opsnap"})
+		_, _, err := eng.Build(Plan{Node: inc, Engine: engineExtra}, cmdbuild.DBConn{Host: "db", Port: 5432, User: "backup"}, t.TempDir(), BuildEnv{Self: "/opt/opsnap/opsnap"})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "增量计划缺少上一次备份的清单")
 	}
@@ -188,6 +188,17 @@ func (f *fixture) withPGPhysical(
 		f.t.Cleanup(func() { inspectPG = old })
 		inspectPG = inspect
 	}
+}
+
+// jobSnapshotListings 按任务列快照的 restic 调用（不含回滚时按运行标签的查询）
+func jobSnapshotListings(f *fixture) []cmdbuild.Cmd {
+	var out []cmdbuild.Cmd
+	for _, c := range calls(f.exec, "restic", "snapshots") {
+		if !strings.Contains(strings.Join(c.Args, " "), "run:") {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // savedStateOf 读取任务已保存的引擎状态并解析；没有时返回 nil
@@ -562,6 +573,22 @@ func TestPGPhysicalChainSelection(t *testing.T) {
 		assert.Equal(t, run_entity.StatusFailed, r.Status)
 		assert.Contains(t, r.Reason, "17")
 		assert.Empty(t, calls(f.exec, "restic", "backup"))
+		// 预检不通过时不应再按任务列快照选链（加锁、读仓库），避免仓库错误盖住真正原因
+		assert.Len(t, jobSnapshotListings(f), 1, "只应有访问存储位置时的那一次列快照")
+	})
+
+	t.Run("取不到集群系统标识时直接失败并说明原因，不访问仓库", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pgPhysicalJob(t, 7)
+		f.withPGPhysical(func() time.Time { return baseTime }, f.exec, func(context.Context, cmdbuild.DBConn) (PGPhysicalInfo, error) {
+			return PGPhysicalInfo{SystemID: "", PGMajor: 18}, nil
+		})
+		r := f.run(t, j.ID, run_entity.TriggerManual)
+		assert.Equal(t, run_entity.StatusFailed, r.Status)
+		assert.Contains(t, r.Reason, "system_identifier")
+		assert.NotContains(t, r.Reason, "主版本为 18")
+		assert.Len(t, jobSnapshotListings(f), 1, "只应有访问存储位置时的那一次列快照")
+		assert.Empty(t, calls(f.exec, "restic", "backup"))
 	})
 
 	t.Run("经 SSH 转发执行物理备份并严格遮盖凭据", func(t *testing.T) {
@@ -921,6 +948,43 @@ func TestPGPhysicalDowngrade(t *testing.T) {
 		r := f.run(t, j.ID, run_entity.TriggerManual)
 		assert.Equal(t, run_entity.StatusFailed, r.Status, logText(r))
 		assert.Len(t, calls(f.exec, "restic", "backup"), 1, "WAL 被回收属于运行期错误，多行输出后也不得误降级")
+	})
+
+	t.Run("增量失败后复检发现主版本变化（集群标识不变）：同运行改做全量", func(t *testing.T) {
+		f := setupRunTest(t)
+		j := f.pgPhysicalJob(t, 7)
+		seedExistingFull(t, f, j)
+		mr := &manifestWritingRunner{
+			Fake:      f.exec,
+			manifests: [][]byte{makeTestManifest(testPGSysID, 1, "0/4000028", "0/4000100")},
+		}
+		probeCount := 0
+		f.withPGPhysical(func() time.Time { return baseTime.Add(time.Hour) }, mr, func(context.Context, cmdbuild.DBConn) (PGPhysicalInfo, error) {
+			probeCount++
+			major := 18
+			if probeCount > 1 {
+				major = 19
+			}
+			// WAL Summary 始终完整覆盖，只有主版本在复检时变化
+			return PGPhysicalInfo{
+				SystemID: testPGSysID, PGMajor: major, SummarizeWAL: "on",
+				WALSummaries:  []PGWALSummary{{Timeline: 1, StartLSN: "0/2000000", EndLSN: "0/3000000"}},
+				SummarizedTLI: 1, SummarizedLSN: "0/3000000",
+			}, nil
+		})
+		f.exec.On(executor.Match("restic", "backup"),
+			executor.Step{ExitCode: 1, Output: "pg_basebackup: error: unexpected response from server"},
+			executor.Step{Output: summary(testFullID4, 4096, 2048)},
+		)
+
+		r := f.run(t, j.ID, run_entity.TriggerManual)
+		require.Equal(t, run_entity.StatusSuccess, r.Status, logText(r))
+		assert.Contains(t, logText(r), "集群标识或 PostgreSQL 主版本发生变化")
+		backups := calls(f.exec, "restic", "backup")
+		require.Len(t, backups, 2)
+		m2, _, _ := chain.ParseTags(parseTagsFromBackupCmd(backups[1]))
+		assert.Equal(t, chain.KindFull, m2.Kind)
+		assert.Equal(t, testPGSysID+"/19", m2.Identity)
 	})
 
 	t.Run("降级全量也失败时整次运行失败、不留快照且保留上一份已提交清单", func(t *testing.T) {

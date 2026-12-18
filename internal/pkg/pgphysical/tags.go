@@ -2,6 +2,7 @@ package pgphysical
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/opskat/opsnap/internal/pkg/chain"
 )
@@ -33,4 +34,17 @@ func NewNode(kind, chainID string, seq int, parentID, systemID string, pgMajor i
 // Identity 把 PostgreSQL 集群标识与主版本编码为链节点的身份字符串
 func Identity(systemID string, pgMajor int) string {
 	return systemID + identitySeparator + strconv.Itoa(pgMajor)
+}
+
+// MajorOf 从链节点身份里取出 PostgreSQL 主版本；格式不对时返回 0
+func MajorOf(identity string) int {
+	_, major, ok := strings.Cut(identity, identitySeparator)
+	if !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(major)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }

@@ -343,7 +343,7 @@ func buildChainInfo(
 		Chain:       nodes,
 	}
 	if res.Complete {
-		info.RestoreCommand = restoreCommandForChain(node.Engine, nodes)
+		info.RestoreCommand = restoreCommandForChain(node.Engine, node.Identity, nodes)
 		return info
 	}
 	if res.MissingID != "" {
