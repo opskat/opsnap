@@ -63,7 +63,7 @@ type AdvancedInput struct {
 	// Compression auto | max | off，空表示 auto
 	Compression string   `json:"compression"`
 	ExtraArgs   []string `json:"extra_args"`
-	// FullIntervalDays PostgreSQL 物理备份全量间隔天数（0–365）；请求未传默认 7，显式传 0 表示只首次全量之后一直增量；响应始终返回具体值
+	// FullIntervalDays 增量备份的全量间隔天数（0–365）；请求未传默认 7，显式传 0 表示只首次全量之后一直增量；响应始终返回具体值
 	FullIntervalDays *int `json:"full_interval_days"`
 }
 
@@ -71,7 +71,7 @@ type AdvancedInput struct {
 type JobInput struct {
 	Name       string `json:"name"`
 	SourceType string `json:"source_type"` // mysql | postgres | redis | mongodb | files
-	// BackupMode PostgreSQL 备份方式：logical（默认）| physical
+	// BackupMode PostgreSQL 备份方式：logical（默认）| incremental（物理增量）
 	BackupMode string `json:"backup_mode"`
 	// ServerID 经 SSH 的数据库任务和文件任务使用的服务器
 	ServerID int64  `json:"server_id"`

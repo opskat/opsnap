@@ -37,7 +37,7 @@ type ChainNode struct {
 }
 
 // ChainInfo 增量快照的链信息、恢复点、可恢复状态与恢复步骤；字段与引擎无关，
-// 引擎私有的信息（如 PostgreSQL 主版本）只体现在 Engine 与 RestoreCommand 文本里。
+// 引擎私有的信息（如 PostgreSQL 主版本）编码在 Identity 里，并由引擎写进 RestoreCommand 文本。
 type ChainInfo struct {
 	// Engine 增量引擎名，例如 pg-physical
 	Engine string `json:"engine"`

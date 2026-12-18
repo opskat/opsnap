@@ -18,8 +18,6 @@ type BackupStateRepo interface {
 	Save(ctx context.Context, s *job_entity.JobBackupState) error
 	// Latest 返回任务最近一次保存的状态；没有时返回 (nil, nil)
 	Latest(ctx context.Context, jobID int64) (*job_entity.JobBackupState, error)
-	// ReencryptAll 用 fn 把每个状态的密文重新加密（主密钥轮换）
-	ReencryptAll(ctx context.Context, fn func(string) (string, error)) error
 }
 
 var defaultBackupState BackupStateRepo
@@ -53,24 +51,4 @@ func (r *backupStateRepo) Latest(ctx context.Context, jobID int64) (*job_entity.
 		return nil, err
 	}
 	return ret, nil
-}
-
-func (r *backupStateRepo) ReencryptAll(ctx context.Context, fn func(string) (string, error)) error {
-	var all []*job_entity.JobBackupState
-	if err := db.Ctx(ctx).Find(&all).Error; err != nil {
-		return err
-	}
-	for _, s := range all {
-		if s.StateEnc == "" {
-			continue
-		}
-		v, err := fn(s.StateEnc)
-		if err != nil {
-			return err
-		}
-		if err := db.Ctx(ctx).Model(s).Select("state_enc").Updates(&job_entity.JobBackupState{StateEnc: v}).Error; err != nil {
-			return err
-		}
-	}
-	return nil
 }

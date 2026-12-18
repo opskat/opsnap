@@ -313,7 +313,7 @@ definitions:
           type: string
         type: array
       full_interval_days:
-        description: PostgreSQL 物理备份全量间隔天数（0–365）；请求未传默认 7，显式传 0 表示只首次全量之后一直增量；响应始终返回具体值
+        description: 增量备份的全量间隔天数（0–365）；请求未传默认 7，显式传 0 表示只首次全量之后一直增量；响应始终返回具体值
         type: integer
       timeout_sec:
         description: 超时秒数，0 表示默认 2 小时

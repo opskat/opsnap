@@ -30,7 +30,7 @@ type JobRepo interface {
 	// MarkForgetPending 延后清理时打锚点：已经有锚点就不动（保留首次延后的时间），没有才写入 at。
 	// 「有没有锚点」由数据库判断，不用调用方内存里的值——补做可能刚把标记清掉。
 	MarkForgetPending(ctx context.Context, id int64, at int64) error
-	// Delete 删除任务及其本地 PostgreSQL 备份清单，不触及存储位置里的快照
+	// Delete 删除任务及其本地增量引擎状态，不触及存储位置里的快照
 	Delete(ctx context.Context, id int64) error
 	// CountByServer 每台服务器被多少个任务使用；经 SSH 的数据库和文件任务才计入
 	CountByServer(ctx context.Context) (map[int64]int, error)

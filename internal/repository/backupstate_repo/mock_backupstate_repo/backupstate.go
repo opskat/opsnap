@@ -56,20 +56,6 @@ func (mr *MockBackupStateRepoMockRecorder) Latest(ctx, jobID any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Latest", reflect.TypeOf((*MockBackupStateRepo)(nil).Latest), ctx, jobID)
 }
 
-// ReencryptAll mocks base method.
-func (m *MockBackupStateRepo) ReencryptAll(ctx context.Context, fn func(string) (string, error)) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ReencryptAll", ctx, fn)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// ReencryptAll indicates an expected call of ReencryptAll.
-func (mr *MockBackupStateRepoMockRecorder) ReencryptAll(ctx, fn any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReencryptAll", reflect.TypeOf((*MockBackupStateRepo)(nil).ReencryptAll), ctx, fn)
-}
-
 // Save mocks base method.
 func (m *MockBackupStateRepo) Save(ctx context.Context, s *job_entity.JobBackupState) error {
 	m.ctrl.T.Helper()
